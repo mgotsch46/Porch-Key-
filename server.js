@@ -3469,7 +3469,8 @@ app.get('/api/admin/properties/:id', adminOnly, (req, res) => {
   const prop = ownedProperty(req, req.params.id);
   if (!prop) return res.status(404).json({ error: 'Not found' });
   const basis = propertyBasis(prop.id);
-  const loan = get(`SELECT * FROM loans WHERE property_id=? ORDER BY id DESC LIMIT 1`, prop.id);
+  // A cancelled loan no longer occupies the house, so the page offers a new sale.
+  const loan = get(`SELECT * FROM loans WHERE property_id=? AND status!='cancelled' ORDER BY id DESC LIMIT 1`, prop.id);
   const tenant = loan && loan.tenant_user_id
     ? get('SELECT id, name, email, phone FROM users WHERE id=?', loan.tenant_user_id) : null;
   const pml = all('SELECT * FROM pml_loans WHERE property_id=?', prop.id);
@@ -3653,8 +3654,14 @@ app.post('/api/admin/properties/:id/sell', adminOnly, async (req, res, next) => 
     if (!b[f]) return res.status(400).json({ error: `Missing ${f}` });
   }
   const email = String(b.buyer_email).toLowerCase().trim();
-  if (get('SELECT id FROM users WHERE email=?', email)) {
-    return res.status(400).json({ error: 'That buyer email already has an account' });
+  // A buyer already in the app can take a new loan — after a cancelled deal is redone
+  // as a new note, say — as long as they belong to this company and have no live loan.
+  // They keep their login; nobody is re-invited.
+  const existing = get('SELECT * FROM users WHERE email=?', email);
+  if (existing) {
+    const reusable = existing.role === 'tenant' && existing.company_id === req.companyId && !existing.deleted_at &&
+      !get("SELECT id FROM loans WHERE tenant_user_id=? AND status IN ('active','default')", existing.id);
+    if (!reusable) return res.status(400).json({ error: 'That buyer email already has an account' });
   }
   const co_buyers = cleanCobuyers(b.co_buyers);
   if (co_buyers.error) return res.status(400).json({ error: co_buyers.error });
@@ -3663,8 +3670,10 @@ app.post('/api/admin/properties/:id/sell', adminOnly, async (req, res, next) => 
   }
   try {
     const co = get('SELECT * FROM companies WHERE id=?', req.companyId);
-    const temp = 'TB-' + crypto.randomInt(100000, 999999) + '!';
-    const u = run(`INSERT INTO users (company_id, email, password_hash, role, name, phone, must_change_password)
+    const temp = existing ? null : 'TB-' + crypto.randomInt(100000, 999999) + '!';
+    const u = existing
+      ? (run('UPDATE users SET archived_at=NULL, archived_reason=NULL WHERE id=?', existing.id), { lastInsertRowid: existing.id })
+      : run(`INSERT INTO users (company_id, email, password_hash, role, name, phone, must_change_password)
       VALUES (?,?,?,?,?,?,1)`, req.companyId, email, hashPassword(temp), 'tenant',
       b.buyer_name, addr.formatPhone(b.buyer_phone) || null);
     // Principal & interest is computed from the note terms unless you deliberately override it.
@@ -3712,6 +3721,11 @@ app.post('/api/admin/properties/:id/sell', adminOnly, async (req, res, next) => 
     }
     run("UPDATE properties SET status='sold', phase='sold', phase_updated_at=datetime('now') WHERE id=?", prop.id);
     for (const cb of co_buyers.list) addCobuyer(req.companyId, prop.id, cb);
+
+    if (existing) {
+      return res.json({ loan_id: loanId, tenant_user_id: existing.id, existing_buyer: true,
+        sms_enabled: sms.smsEnabled(co), invite: { sent: false, error: null } });
+    }
 
     const phone = sms.normalizePhone(b.buyer_phone);
     const inv = run(`INSERT INTO invitations (company_id, loan_id, user_id, phone, temp_password, channel)

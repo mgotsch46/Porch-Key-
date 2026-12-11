@@ -3601,6 +3601,30 @@ async function main() {
     x = await req(`/api/admin/loans/${nl}/dc101/prepare`, { method: 'POST', body: '{}' });
     ok(x.status === 400 && /mortgage/i.test(x.json.error), 'a DC 101 cannot be prepared on a mortgage');
 
+    // Redo a deal as a new note: cancel the old loan, sell again to the same buyer.
+    x = await req(`/api/admin/properties/${np}/sell`, { method: 'POST', body: JSON.stringify({
+      buyer_name: 'Ivy Investor', buyer_email: 'ivy.investor@test.com', sale_price_cents: 1, principal_cents: 1,
+      interest_rate_bps: 1, term_months: 1, first_payment_date: '2027-01-01' }) });
+    ok(x.status === 400, 'a buyer with a live loan cannot be sold a second one');
+    x = await req('/api/admin/loans/' + nl, { method: 'PUT', body: JSON.stringify({ status: 'cancelled' }) });
+    ok(x.json.loan.status === 'cancelled', 'the old loan is cancelled');
+    x = await req('/api/admin/properties/' + np);
+    ok(!x.json.loan, 'a house whose only loan is cancelled offers a new sale');
+    x = await req(`/api/admin/properties/${np}/sell`, { method: 'POST', body: JSON.stringify({
+      buyer_name: 'Ivy Investor', buyer_email: 'Ivy.Investor@test.com', loan_type: 'mortgage_note',
+      escrow_structure: 'pi', buyer_type: 'investor', sale_price_cents: 6500000, principal_cents: 6500000,
+      interest_rate_bps: 900, term_months: 300, first_payment_date: '2027-01-01' }) });
+    ok(x.status === 200 && x.json.existing_buyer && !x.json.temp_password,
+      'the same buyer goes on the new note with their existing login, no new invitation');
+    const nl2 = x.json.loan_id;
+    x = await req('/api/admin/loans/' + nl2);
+    ok(x.json.loan.loan_type === 'mortgage_note' && x.json.loan.principal_balance_cents === 6500000 &&
+       x.json.ledger.length === 0, 'the new note starts with a clean ledger');
+    x = await req(`/api/admin/loans/${nl}`);
+    ok(x.json.loan.status === 'cancelled' && x.json.ledger !== undefined, 'the old loan and its history are kept');
+    x = await req('/api/admin/properties/' + np);
+    ok(x.json.loan && x.json.loan.id === nl2, 'the house now shows the new note');
+
     // The new-loan form takes the same options.
     pr = await req('/api/admin/properties', { method: 'POST', body: JSON.stringify({ address: '78 Note Ave', city: 'Flint', state: 'MI' }) });
     x = await req('/api/admin/loans', { method: 'POST', body: JSON.stringify({

@@ -2963,7 +2963,10 @@ async function doSell(pid){
       beneficial_interest_pct:$('sl-bi').value?parseFloat($('sl-bi').value):null })});
     closeModal();
     // The text already went out with the sale. Only stop and ask if it did not.
-    if(r.invite && r.invite.sent){
+    if(r.existing_buyer){
+      toast('Loan opened — this buyer already has a login and keeps using it.');
+      loadProps(); openProp(pid);
+    } else if(r.invite && r.invite.sent){
       toast('Sale recorded — invitation texted to ' + (r.invite.phone||'the buyer') + '.');
       loadProps(); openProp(pid);
     } else {
