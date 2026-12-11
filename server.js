@@ -586,6 +586,14 @@ const money = c => (c / 100).toFixed(2);
 // collected alongside them, so $800 P&I plus $50 escrow carries an $80 fee, not $85.
 // Anything an admin types wins; this only fills the blank.
 const defaultLateFeeCents = (paymentCents) => Math.round((Number(paymentCents) || 0) * 0.10);
+// Payment structure: PITI escrows taxes and insurance, PIT escrows taxes only, P&I
+// escrows nothing (the buyer pays both directly). Anything unrecognized is PITI.
+const normStructure = (v) => (v === 'pit' || v === 'pi') ? v : 'piti';
+const STRUCTURE_LABELS = { piti: 'PITI', pit: 'PIT', pi: 'P&I' };
+const normBuyerType = (v) => v === 'investor' ? 'investor' : 'tenant_buyer';
+// Michigan and Illinois default tracks are land contract forfeiture. A mortgage and
+// note is foreclosed, not forfeited, so it never rides those tracks.
+const isForfeitable = (loan) => loan && loan.loan_type !== 'mortgage_note';
 
 // ---------- servicing helpers ----------
 function assessRecurringCharges(loan) {
@@ -1421,7 +1429,7 @@ Signature: _______________________________   Date: ____________`;
 
 function miPartialReceipt({ loan, alloc, amountCents, method, entryDate, owedBefore }) {
   const property = get('SELECT * FROM properties WHERE id=?', loan.property_id);
-  if (!noticeRules.isMichigan(property)) return;
+  if (!noticeRules.isMichigan(property) || !isForfeitable(loan)) return;
   const co = get('SELECT * FROM companies WHERE id=?', loan.company_id);
   const tenant = loan.tenant_user_id ? get('SELECT * FROM users WHERE id=?', loan.tenant_user_id) : null;
   const money = (c) => '$' + (c / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -1699,7 +1707,9 @@ async function runNoticeSweep() {
       const co = co0;
 
       // Michigan runs its own statutory track and never touches the generic ladder.
-      if (noticeRules.isMichigan(property)) {
+      // A mortgage and note is not a land contract: it skips both forfeiture tracks and
+      // its legal rungs are held below, for counsel, like a state with no track.
+      if (noticeRules.isMichigan(property) && isForfeitable(loan)) {
         noticeRules.seedLadder(loan.company_id);
 
         // Once the DC 101 is out the door, the only automated job left is watching
@@ -1755,7 +1765,7 @@ async function runNoticeSweep() {
       }
 
       // Illinois runs its own sequence and never touches the generic ladder either.
-      if (noticeRules.isIllinois(property)) {
+      if (noticeRules.isIllinois(property) && isForfeitable(loan)) {
         await runIllinois({ loan, property, tenant, co, status, dueDate, period, daysPast });
         continue;
       }
@@ -1768,18 +1778,24 @@ async function runNoticeSweep() {
       // The generic wording is not drawn from any particular state's statute, and day 31
       // goes certified over the Legal department's name — exactly the document a court
       // reads back to you later. Courtesy reminders are unaffected and still go out.
-      if (due.fire.notice_type === 'legal_notice' && !noticeRules.hasLegalTrack(property)) {
+      const mortgage = !isForfeitable(loan);
+      if (due.fire.notice_type === 'legal_notice' && (mortgage || !noticeRules.hasLegalTrack(property))) {
         const st = noticeRules.stateOf(property) || 'no state on the property';
         // Recorded against the stage so the rung does not come round again every sweep
         // and pester somebody hourly about the same decision.
         run(`INSERT INTO notices (loan_id, type, period, stage, subject, body, days_past_due, delivery_json)
           VALUES (?,?,?,?,?,?,?,?)`, loan.id, 'legal_notice', period, due.fire.stage,
-          `${due.fire.label} — HELD, no legal track for ${st}`,
-          `Not sent. This rung is a legal notice, and PorchPay only has a researched ` +
-          `default sequence for Michigan and Illinois. Sending the generic wording into ` +
-          `${st} could put a defective notice on the record.\n\n` +
-          `Handle this account by hand, with counsel licensed in ${st}.`,
-          daysPast, JSON.stringify({ held: true, reason: 'no_legal_track', state: st }));
+          mortgage ? `${due.fire.label} — HELD, mortgage/note default` : `${due.fire.label} — HELD, no legal track for ${st}`,
+          mortgage
+            ? `Not sent. This loan is a mortgage and note, and a mortgage default is enforced by ` +
+              `foreclosure, not land contract forfeiture. PorchPay has no foreclosure sequence, and ` +
+              `the generic wording could put a defective notice on the record.\n\n` +
+              `Handle this account by hand, with counsel licensed in ${st}.`
+            : `Not sent. This rung is a legal notice, and PorchPay only has a researched ` +
+              `default sequence for Michigan and Illinois. Sending the generic wording into ` +
+              `${st} could put a defective notice on the record.\n\n` +
+              `Handle this account by hand, with counsel licensed in ${st}.`,
+          daysPast, JSON.stringify({ held: true, reason: mortgage ? 'mortgage_note' : 'no_legal_track', state: st }));
         for (const skipped of due.skip) {
           run(`INSERT INTO notices (loan_id, type, period, stage, subject, body, days_past_due, delivery_json)
             VALUES (?,?,?,?,?,?,?,?)`, loan.id, skipped.notice_type, period, skipped.stage,
@@ -1789,11 +1805,11 @@ async function runNoticeSweep() {
         }
         const addr = property ? property.address : 'loan #' + loan.id;
         notifyAdmins(loan.company_id, {
-          kind: 'notice', title: `⚖️ Legal notice held — ${st} has no track`,
+          kind: 'notice', title: mortgage ? `⚖️ Legal notice held — mortgage/note default` : `⚖️ Legal notice held — ${st} has no track`,
           body: `${addr}: ${due.fire.label} was not sent. Handle by hand with local counsel.`,
           url: '/staff', dedupeKey: `notrack-${loan.id}-${period}-${due.fire.stage}`,
         });
-        console.warn(`Held ${due.fire.stage} for loan ${loan.id}: no legal track for ${st}`);
+        console.warn(`Held ${due.fire.stage} for loan ${loan.id}: ${mortgage ? 'mortgage/note default' : 'no legal track for ' + st}`);
         continue;
       }
 
@@ -3654,8 +3670,10 @@ app.post('/api/admin/properties/:id/sell', adminOnly, async (req, res, next) => 
     // Principal & interest is computed from the note terms unless you deliberately override it.
     const payment = b.payment_cents ||
       loanEngine.calcPayment(b.principal_cents, b.interest_rate_bps, b.term_months);
-    const taxes = b.monthly_taxes_cents || 0;
-    const insurance = b.monthly_insurance_cents || 0;
+    const structure = normStructure(b.escrow_structure);
+    // P&I escrows nothing, so no tax or insurance figure is carried on the loan.
+    const taxes = structure === 'pi' ? 0 : (b.monthly_taxes_cents || 0);
+    const insurance = structure === 'pi' ? 0 : (b.monthly_insurance_cents || 0);
     const utilities = b.monthly_utilities_cents || 0;
     const servicing = b.monthly_servicing_cents || 0;
     const misc = b.monthly_misc_cents || 0;
@@ -3664,8 +3682,8 @@ app.post('/api/admin/properties/:id/sell', adminOnly, async (req, res, next) => 
     const l = run(`INSERT INTO loans (company_id, property_id, tenant_user_id, loan_type,
         sale_price_cents, down_payment_cents, principal_cents, interest_rate_bps, term_months,
         payment_cents, escrow_cents, late_fee_cents, grace_days, first_payment_date, due_day,
-        principal_balance_cents, beneficial_interest_pct)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+        principal_balance_cents, beneficial_interest_pct, escrow_structure, buyer_type)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
       req.companyId, prop.id, u.lastInsertRowid, b.loan_type || 'land_contract',
       b.sale_price_cents, b.down_payment_cents || 0, b.principal_cents, b.interest_rate_bps,
       b.term_months, payment, escrow,
@@ -3673,7 +3691,7 @@ app.post('/api/admin/properties/:id/sell', adminOnly, async (req, res, next) => 
       b.grace_days ?? prop.grace_days ?? 5,
       b.first_payment_date,
       b.due_day ?? prop.due_day ?? Number(String(b.first_payment_date).slice(8, 10)),
-      b.principal_cents, b.beneficial_interest_pct || null);
+      b.principal_cents, b.beneficial_interest_pct || null, structure, normBuyerType(b.buyer_type));
     const loanId = l.lastInsertRowid;
     run('UPDATE loans SET final_payment_date=? WHERE id=?',
       loanEngine.finalPaymentDate(b.first_payment_date, b.term_months), loanId);
@@ -4411,7 +4429,7 @@ app.get('/api/admin/loans/:id/workflow', adminOnly, (req, res, next) => {
       daysPast = Math.floor((new Date(today() + 'T00:00:00Z') - dueObj) / 86400000);
     }
     const grace = Number(loan.grace_days) || 0;
-    const mi = noticeRules.isMichigan(property);
+    const mi = noticeRules.isMichigan(property) && isForfeitable(loan);
     const sent = all(`SELECT * FROM notices WHERE loan_id=? AND stage IS NOT NULL ORDER BY id`, loan.id);
     // The current missed payment's cycle when it has activity; otherwise the most
     // recent cycle that does. A rung fired in June is still history worth seeing in
@@ -5935,6 +5953,9 @@ app.post('/api/admin/loans/:id/escrow/analyze', adminOnly, (req, res, next) => {
     if (!loan) return res.status(404).json({ error: 'No such loan' });
     const a = escrow.analyze(loan.id);
     const id = escrow.saveAnalysis(a);
+    if (req.body && req.body.apply && normStructure(loan.escrow_structure) === 'pi') {
+      return res.status(400).json({ error: 'This loan is P&I only — nothing is escrowed. Change its payment structure first.' });
+    }
     if (req.body && req.body.apply) {
       run('UPDATE loans SET escrow_cents=? WHERE id=?', a.new_monthly_cents, loan.id);
     }
@@ -6866,6 +6887,9 @@ app.post('/api/admin/loans/:id/dc101/prepare', adminOnly, (req, res, next) => {
     if (!noticeRules.isMichigan(property)) {
       return res.status(400).json({ error: 'DC 101 is a Michigan form — this property is not in Michigan' });
     }
+    if (!isForfeitable(loan)) {
+      return res.status(400).json({ error: 'DC 101 is a land contract forfeiture notice — this loan is a mortgage and note' });
+    }
     loan = assessRecurringCharges(loan);
     const ledger = all('SELECT * FROM ledger WHERE loan_id=?', loan.id);
     const status = loanEngine.loanStatus(loan, ledger, today());
@@ -7319,13 +7343,14 @@ app.post('/api/admin/loans', adminOnly, (req, res) => {
   const payment = b.payment_cents || loanEngine.calcPayment(b.principal_cents, b.interest_rate_bps, b.term_months);
   const r = run(`INSERT INTO loans (company_id, property_id, tenant_user_id, loan_type, sale_price_cents, down_payment_cents,
       principal_cents, interest_rate_bps, term_months, payment_cents, escrow_cents, late_fee_cents, grace_days,
-      first_payment_date, due_day, principal_balance_cents, beneficial_interest_pct, escrow_structure)
-     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      first_payment_date, due_day, principal_balance_cents, beneficial_interest_pct, escrow_structure, buyer_type)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
     req.companyId, b.property_id, b.tenant_user_id || null, b.loan_type || 'land_contract', b.sale_price_cents,
     b.down_payment_cents || 0, b.principal_cents, b.interest_rate_bps, b.term_months, payment,
-    b.escrow_cents || 0, b.late_fee_cents ?? defaultLateFeeCents(payment), b.grace_days ?? 5, b.first_payment_date,
+    normStructure(b.escrow_structure) === 'pi' ? 0 : (b.escrow_cents || 0),
+    b.late_fee_cents ?? defaultLateFeeCents(payment), b.grace_days ?? 5, b.first_payment_date,
     b.due_day || Number(b.first_payment_date.slice(8, 10)), b.principal_cents, b.beneficial_interest_pct || null,
-    b.escrow_structure === 'pit' ? 'pit' : 'piti');
+    normStructure(b.escrow_structure), normBuyerType(b.buyer_type));
   // A buyer already in the app gets this loan's welcome guide now — city from the
   // property, PIT or PITI from the loan just written. A buyer who has not accepted
   // terms yet gets it at that moment instead; either way it sends itself exactly once.
@@ -7347,6 +7372,7 @@ app.post('/api/admin/loans/:id/homebuyer-guide', adminOnly, (req, res, next) => 
     if (!loan.tenant_user_id) return res.status(400).json({ error: 'No buyer is linked to this loan yet' });
     const property = get('SELECT * FROM properties WHERE id=?', loan.property_id);
     if (!noticeRules.isMichigan(property)) return res.status(400).json({ error: 'The welcome guide covers Michigan properties' });
+    if (loan.buyer_type === 'investor') return res.status(400).json({ error: 'The welcome guide is for tenant buyers moving in — this buyer is an investor' });
     const r = sendHomebuyerGuide(loan.tenant_user_id, { force: true });
     res.json({ ok: true, ...r });
   } catch (e) { next(e); }
@@ -7371,20 +7397,28 @@ app.put('/api/admin/loans/:id', adminOnly, (req, res) => {
     'principal_cents', 'interest_rate_bps', 'term_months', 'first_payment_date', 'due_day',
     'principal_balance_cents', 'escrow_balance_cents', 'fees_due_cents',
     'monthly_taxes_cents', 'monthly_insurance_cents', 'monthly_utilities_cents',
-    'monthly_servicing_cents', 'monthly_misc_cents', 'misc_label'];
-  const b = req.body || {};
-  if (b.escrow_structure !== undefined) b.escrow_structure = b.escrow_structure === 'pit' ? 'pit' : 'piti';
+    'monthly_servicing_cents', 'monthly_misc_cents', 'misc_label', 'buyer_type'];
+  const b = { ...(req.body || {}) };
+  if (b.escrow_structure !== undefined) b.escrow_structure = normStructure(b.escrow_structure);
+  if (b.buyer_type !== undefined) b.buyer_type = normBuyerType(b.buyer_type);
+  const structure = b.escrow_structure ?? normStructure(loan.escrow_structure);
   const structureChanged = b.escrow_structure !== undefined &&
-    b.escrow_structure !== (loan.escrow_structure || 'piti');
+    b.escrow_structure !== normStructure(loan.escrow_structure);
+  // P&I escrows nothing: the monthly escrow and the tax and insurance figures behind it
+  // are all zero, whatever the form sent. (Any escrow balance already held is left
+  // alone; refund or disburse it by hand.)
+  if (structure === 'pi') {
+    b.escrow_cents = 0; b.monthly_taxes_cents = 0; b.monthly_insurance_cents = 0;
+  } else if (b.monthly_taxes_cents !== undefined || b.monthly_insurance_cents !== undefined ||
+             (structureChanged && normStructure(loan.escrow_structure) === 'pi')) {
+    // Escrow is taxes + insurance, so keep it in step when either changes, or when a
+    // P&I loan starts escrowing again.
+    const taxes = b.monthly_taxes_cents ?? loan.monthly_taxes_cents ?? 0;
+    const insurance = b.monthly_insurance_cents ?? loan.monthly_insurance_cents ?? 0;
+    b.escrow_cents = taxes + insurance;
+  }
   const sets = [], vals = [];
   for (const k of allowed) if (b[k] !== undefined) { sets.push(`${k}=?`); vals.push(b[k]); }
-
-  // Escrow is taxes + insurance, so keep it in step when either changes.
-  const taxes = b.monthly_taxes_cents ?? loan.monthly_taxes_cents ?? 0;
-  const insurance = b.monthly_insurance_cents ?? loan.monthly_insurance_cents ?? 0;
-  if (b.monthly_taxes_cents !== undefined || b.monthly_insurance_cents !== undefined) {
-    sets.push('escrow_cents=?'); vals.push(taxes + insurance);
-  }
   // Recompute P&I from the terms when asked.
   if (b.recalc_payment) {
     const principal = b.principal_cents ?? loan.principal_cents;
@@ -7405,8 +7439,10 @@ app.put('/api/admin/loans/:id', adminOnly, (req, res) => {
     const after = get('SELECT * FROM loans WHERE id=?', loan.id);
     const taxChanged = (after.monthly_taxes_cents || 0) !== (loan.monthly_taxes_cents || 0);
     const insChanged = (after.monthly_insurance_cents || 0) !== (loan.monthly_insurance_cents || 0);
-    if ((taxChanged || insChanged) && after.tenant_user_id) escrowUpdateStatement(loan, after);
-    // Flipping PIT ↔ PITI changes what the welcome guide says about insurance — the
+    if ((taxChanged || insChanged) && after.tenant_user_id && normStructure(after.escrow_structure) !== 'pi') {
+      escrowUpdateStatement(loan, after);
+    }
+    // Changing PITI / PIT / P&I changes what the welcome guide says about insurance — the
     // one already in the buyer's documents is now wrong, so a corrected copy goes out.
     if (structureChanged && after.tenant_user_id) {
       const t = get('SELECT terms_accepted_at FROM users WHERE id=?', after.tenant_user_id);
@@ -7423,7 +7459,7 @@ function escrowUpdateText({ before, after, property, effective }) {
   const money = (c) => '$' + ((c || 0) / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   const oldTotal = (before.payment_cents || 0) + (before.escrow_cents || 0);
   const newTotal = (after.payment_cents || 0) + (after.escrow_cents || 0);
-  const piti = (after.escrow_structure || 'piti') !== 'pit';
+  const piti = normStructure(after.escrow_structure) === 'piti';
   const body =
 `ESCROW UPDATE — TAXES AND INSURANCE
 ${property ? `${property.address}, ${property.city}, ${property.state} ${property.zip}` : ''}
@@ -8170,7 +8206,7 @@ function samplePreviewData(req, { city = 'Flint', structure = 'piti' } = {}) {
 app.get('/api/admin/doc-templates/:key.pdf', adminOnly, (req, res, next) => {
   try {
     const city = ['Flint', 'Detroit', 'Saginaw'].includes(req.query.city) ? req.query.city : 'Flint';
-    const structure = req.query.structure === 'pit' ? 'pit' : 'piti';
+    const structure = normStructure(req.query.structure);
     const { co, property, tenant, loan, status } = samplePreviewData(req, { city, structure });
     const logo = companyLogo(co);
     const iso = (d) => d.toISOString().slice(0, 10);
@@ -9353,6 +9389,9 @@ app.post('/api/tenant/accept-terms', tenantOnly, (req, res) => {
 function sendHomebuyerGuide(tenantUserId, { force } = {}) {
   const loan = get("SELECT * FROM loans WHERE tenant_user_id=? AND status='active' ORDER BY id DESC LIMIT 1", tenantUserId);
   if (!loan) return null;
+  // The guide is written for someone moving into their first home. An investor buyer
+  // is not, so they never get it.
+  if (loan.buyer_type === 'investor') return null;
   const property = get('SELECT * FROM properties WHERE id=?', loan.property_id);
   if (!noticeRules.isMichigan(property)) return null;
   if (!force && get(`SELECT id FROM documents WHERE loan_id=? AND title LIKE 'Welcome guide%'`, loan.id)) return null;
@@ -9363,7 +9402,7 @@ function sendHomebuyerGuide(tenantUserId, { force } = {}) {
   const stored = crypto.randomUUID() + '.pdf';
   fs.writeFileSync(path.join(UPLOAD_DIR, stored), buf);
   const cityLabel = (guide.cityFor(property) || { label: 'Michigan' }).label;
-  const structure = (loan.escrow_structure || 'piti').toUpperCase();
+  const structure = STRUCTURE_LABELS[normStructure(loan.escrow_structure)];
   run(`INSERT INTO documents (company_id, loan_id, property_id, kind, category, title, filename, stored_name, mime, visible_to_tenant)
        VALUES (?,?,?,?,?,?,?,?,?,1)`,
     loan.company_id, loan.id, loan.property_id, 'other', 'misc_shared',

@@ -52,7 +52,8 @@ async function extractLoanTerms(files /* [{buffer, mime, filename}] */) {
     text: 'Extract the loan/contract terms from these closing documents and respond with ONLY a JSON object.',
   });
   const system = `You are a loan servicing assistant for a real estate investor who sells homes to tenant buyers
-via land contracts (contract for deed) or beneficial interest assignments in land trusts.
+via land contracts (contract for deed), beneficial interest assignments in land trusts, or seller-financed
+mortgages and promissory notes where the deed transferred at closing.
 Extract the deal terms from the closing documents. Respond with ONLY valid JSON matching this schema
 (use null for anything not found; all money amounts as numbers in DOLLARS; dates as YYYY-MM-DD):
 {
@@ -60,7 +61,7 @@ Extract the deal terms from the closing documents. Respond with ONLY valid JSON 
   "buyer_email": string|null,
   "buyer_phone": string|null,
   "property_address": string|null, "city": string|null, "state": string|null, "zip": string|null,
-  "loan_type": "land_contract" | "land_trust_beneficial_interest" | null,
+  "loan_type": "land_contract" | "agreement_for_deed" | "land_trust_beneficial_interest" | "mortgage_note" | null,
   "trust_name": string|null, "trustee": string|null, "beneficial_interest_pct": number|null,
   "sale_price": number|null,
   "down_payment": number|null,

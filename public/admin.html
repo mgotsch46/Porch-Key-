@@ -1461,7 +1461,21 @@ const AGREEMENT_LABELS = {
   agreement_for_deed: 'Agreement for Deed',
   land_contract: 'Land Contract',
   land_trust_beneficial_interest: 'Beneficial Interest in a Land Trust',
+  mortgage_note: 'Mortgage / Note (seller financed, deed transferred)',
 };
+const STRUCTURE_OPTS = {
+  piti: 'PITI — taxes AND insurance escrowed in the payment',
+  pit: 'PIT — taxes escrowed; buyer pays insurance directly',
+  pi: 'P&I only — nothing escrowed; buyer pays taxes and insurance directly',
+};
+const STRUCTURE_SHORT = { piti: 'PITI', pit: 'PIT', pi: 'P&I' };
+const STRUCTURE_HINT = {
+  piti: 'Taxes and insurance escrowed in the payment',
+  pit: 'Taxes escrowed; buyer pays insurance directly',
+  pi: 'Principal and interest only; buyer pays taxes and insurance directly',
+};
+const BUYER_TYPES = { tenant_buyer: 'Tenant buyer (lives in the home)', investor: 'Investor buyer' };
+const structOf = L => ['pit','pi'].includes(L.escrow_structure) ? L.escrow_structure : 'piti';
 const $ = id => document.getElementById(id);
 const fmt = c => '$' + ((c||0)/100).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
 // Percent entered → basis points, keeping 5 decimals of percent (7.12345% → 712.345 bps).
@@ -1862,7 +1876,7 @@ async function openProp(id){
       ${f.loan
         ? `<button class="primary" style="width:100%" onclick="openLoan(${f.loan.id})">Open the loan</button>
            <p class="note" style="margin:6px 0 0">Sold to ${esc(f.tenant?f.tenant.name:'a buyer')}</p>`
-        : `<button class="primary" style="width:100%" onclick="sellModal(${p.id})">💰 Sell to a tenant buyer</button>`}
+        : `<button class="primary" style="width:100%" onclick="sellModal(${p.id})">💰 Sell to a buyer</button>`}
     </div>
     <!-- One tidy grid: everyday actions first, then housekeeping. Uniform tiles wrap
          cleanly on a phone; the destructive pair sits last and Delete alone is red. -->
@@ -2774,16 +2788,18 @@ async function prefillBuyer(prefix){
 }
 function sellModal(pid){
   setTimeout(()=>{ prefillBuyer('sl'); slMaturity(); },0);
-  modal(`<h2>Sell to a tenant buyer</h2>
+  modal(`<h2>Sell to a buyer</h2>
     <p class="note" style="margin-bottom:14px">This creates the buyer's login, opens the loan, and prepares a text invitation.</p>
     <div class="grid2">
       <div class="field"><label>Buyer name</label><input id="sl-name"></div>
       <div class="field"><label>Buyer email</label><input id="sl-email" type="email"></div>
       <div class="field"><label>Buyer cell phone</label><input id="sl-phone" placeholder="(555) 555-5555"></div>
+      <div class="field"><label>Buyer type</label><select id="sl-btype">
+        ${Object.entries(BUYER_TYPES).map(([k,v])=>`<option value="${k}">${esc(v)}</option>`).join('')}</select></div>
       <div class="field"><label>Agreement type</label><select id="sl-type">
-        <option value="agreement_for_deed">Agreement for Deed</option>
-        <option value="land_contract">Land Contract</option>
-        <option value="land_trust_beneficial_interest">Beneficial Interest in a Land Trust</option></select></div>
+        ${Object.entries(AGREEMENT_LABELS).map(([k,v])=>`<option value="${k}"${k==='land_contract'?' selected':''}>${esc(v)}</option>`).join('')}</select></div>
+      <div class="field"><label>Payment structure</label><select id="sl-struct" onchange="slStruct()">
+        ${Object.entries(STRUCTURE_OPTS).map(([k,v])=>`<option value="${k}">${esc(v)}</option>`).join('')}</select></div>
     </div>
     <div id="sl-cobuyers"></div>
     <button type="button" class="small" id="sl-add-cb" onclick="slAddCobuyer()" style="margin:0 0 14px">➕ Add co-buyer</button>
@@ -2815,9 +2831,9 @@ function sellModal(pid){
     <p class="note" style="margin-bottom:12px">Each shows as its own line in their app, so nothing looks like a mystery charge.</p>
     <div class="grid3">
       <div class="field"><label>Property taxes ($)</label><input id="sl-taxes" type="number" step="0.01" value="0" oninput="slTotal()">
-        <p class="note" style="margin-top:4px">Held in escrow</p></div>
+        <p class="note sl-escnote" style="margin-top:4px">Held in escrow</p></div>
       <div class="field"><label>Insurance ($)</label><input id="sl-ins" type="number" step="0.01" value="0" oninput="slTotal()">
-        <p class="note" style="margin-top:4px">Held in escrow</p></div>
+        <p class="note sl-escnote" style="margin-top:4px">Held in escrow</p></div>
       <div class="field"><label>Utilities ($)</label><input id="sl-util" type="number" step="0.01" value="0" oninput="slTotal()"></div>
       <div class="field"><label>Servicing fee ($)</label><input id="sl-svc" type="number" step="0.01" value="0" oninput="slTotal()"></div>
       <div class="field"><label>Misc. monthly fee ($)</label><input id="sl-misc" type="number" step="0.01" value="0" oninput="slTotal()"></div>
@@ -2910,6 +2926,13 @@ function slPI(){
     slTotal();
   },250);
 }
+// P&I escrows nothing, so the tax and insurance boxes are emptied and locked.
+function slStruct(){
+  const pi=$('sl-struct').value==='pi';
+  for(const id of ['sl-taxes','sl-ins']){ const el=$(id); if(pi) el.value=0; el.disabled=pi; }
+  document.querySelectorAll('.sl-escnote').forEach(n=>n.textContent=pi?'Buyer pays directly — not in the payment':'Held in escrow');
+  slTotal();
+}
 function slTotal(){
   const pi = PI_OVERRIDE && $('sl-pi').value
     ? Math.round(parseFloat($('sl-pi').value)*100)
@@ -2923,6 +2946,7 @@ async function doSell(pid){
     const r=await api(`/api/admin/properties/${pid}/sell`,{method:'POST',body:JSON.stringify({
       buyer_name:$('sl-name').value.trim(), buyer_email:$('sl-email').value.trim(),
       buyer_phone:$('sl-phone').value, co_buyers:slCobuyers(), loan_type:$('sl-type').value,
+      buyer_type:$('sl-btype').value, escrow_structure:$('sl-struct').value,
       sale_price_cents:Math.round(parseFloat($('sl-price').value)*100),
       down_payment_cents:Math.round((parseFloat($('sl-down').value)||0)*100),
       principal_cents:Math.round(parseFloat($('sl-fin').value)*100),
@@ -5107,7 +5131,7 @@ async function loadDocTemplates(){
         ${d.hasCity?`<select id="dt-city-${d.key}" class="small" style="padding:4px 6px">
           <option>Flint</option><option>Detroit</option><option>Saginaw</option></select>`:''}
         ${d.hasStructure?`<select id="dt-str-${d.key}" class="small" style="padding:4px 6px">
-          <option value="piti">PITI</option><option value="pit">PIT</option></select>`:''}
+          <option value="piti">PITI</option><option value="pit">PIT</option><option value="pi">P&amp;I</option></select>`:''}
         <button class="small" onclick="previewDocTemplate('${d.key}',${!!d.hasCity},${!!d.hasStructure})">👁 Preview PDF</button>
       </div>
     </div>`).join('');
@@ -6281,7 +6305,8 @@ async function openLoan(id){
     <p class="note">${AGREEMENT_LABELS[L.loan_type]||'Land contract'}${L.loan_type==='land_trust_beneficial_interest'&&f.property&&f.property.trust_name?' — '+esc(f.property.trust_name)+(f.property.trustee?', trustee: '+esc(f.property.trustee):''):''} ·
       ${rateStr(L.interest_rate_bps)}% · ${L.term_months} mo · started ${fdate(L.first_payment_date)}
       ${L.beneficial_interest_pct?' · BI '+L.beneficial_interest_pct+'%':''}
-      · <span class="pill ${(L.escrow_structure||'piti')==='pit'?'amber':'gray'}" title="${(L.escrow_structure||'piti')==='pit'?'Taxes escrowed; buyer pays insurance directly':'Taxes and insurance escrowed in the payment'}">${(L.escrow_structure||'piti').toUpperCase()}</span></p>
+      · <span class="pill ${structOf(L)==='piti'?'gray':'amber'}" title="${STRUCTURE_HINT[structOf(L)]}">${STRUCTURE_SHORT[structOf(L)]}</span>
+      ${L.buyer_type==='investor'?' · <span class="pill gray">Investor buyer</span>':''}</p>
     <p class="note" style="margin-top:4px">${f.tenant?('📧 <a href="mailto:'+esc(f.tenant.email)+'">'+esc(f.tenant.email)+'</a>'
       +(f.tenant.phone?' · 📱 <a href="tel:'+esc(String(f.tenant.phone).replace(/[^+\d]/g,''))+'">'+esc(f.tenant.phone)+'</a>'
         +' <button class="small" onclick="callNow(\''+esc(String(f.tenant.phone))+'\',\''+esc(f.tenant.name||'the buyer')+'\')">📞 Call</button>'
@@ -7111,6 +7136,7 @@ async function deleteLoan(id,purge){
 function editLoanModal(){
   const L=LOAN_F&&LOAN_F.loan; if(!L) return;
   const d=c=>((c||0)/100).toFixed(2);
+  setTimeout(elStruct,0);
   modal(`<h2>Edit loan terms</h2>
     <p class="note" style="margin-bottom:14px">Corrections apply going forward. Payments already posted are never rewritten, so
       the ledger and this buyer's history stay exactly as they are.</p>
@@ -7135,11 +7161,16 @@ function editLoanModal(){
       </select></div>
     </div>
     <h3 style="font-size:14px;margin:16px 0 10px">Monthly amounts collected with the payment</h3>
-    <div class="field"><label>Payment structure</label><select id="el-struct">
-      <option value="piti"${(L.escrow_structure||'piti')!=='pit'?' selected':''}>PITI — taxes AND insurance escrowed in the payment</option>
-      <option value="pit"${(L.escrow_structure||'piti')==='pit'?' selected':''}>PIT — taxes escrowed; buyer pays insurance directly</option>
+    <div class="grid2">
+    <div class="field"><label>Payment structure</label><select id="el-struct" onchange="elStruct()">
+      ${Object.entries(STRUCTURE_OPTS).map(([k,v])=>`<option value="${k}"${structOf(L)===k?' selected':''}>${esc(v)}</option>`).join('')}
     </select>
-    <p class="note" style="margin-top:4px">This drives the buyer's welcome guide and how the payment is explained to them.</p></div>
+    <p class="note" style="margin-top:4px">This drives the buyer's welcome guide and how the payment is explained to them. P&amp;I zeroes the escrow.</p></div>
+    <div class="field"><label>Buyer type</label><select id="el-btype">
+      ${Object.entries(BUYER_TYPES).map(([k,v])=>`<option value="${k}"${(L.buyer_type||'tenant_buyer')===k?' selected':''}>${esc(v)}</option>`).join('')}
+    </select>
+    <p class="note" style="margin-top:4px">Investor buyers do not get the homeowner welcome guide.</p></div>
+    </div>
     <div class="grid3">
       <div class="field"><label>Taxes ($)</label><input id="el-tax" type="number" step="0.01" value="${d(L.monthly_taxes_cents)}"></div>
       <div class="field"><label>Insurance ($)</label><input id="el-ins" type="number" step="0.01" value="${d(L.monthly_insurance_cents)}"></div>
@@ -7172,6 +7203,10 @@ function editLoanModal(){
     <button class="primary" onclick="saveLoanEdits()">Save changes</button>`);
 }
 const C = id => Math.round(parseFloat($(id).value||0)*100);
+function elStruct(){
+  const pi=$('el-struct').value==='pi';
+  for(const id of ['el-tax','el-ins']){ const el=$(id); if(!el) continue; if(pi) el.value='0.00'; el.disabled=pi; }
+}
 async function elPreview(){
   $('el-calcnote').textContent = $('el-recalc').checked ? ' — P&I will be recalculated on save' : '';
   $('el-pay').disabled = $('el-recalc').checked;
@@ -7184,7 +7219,7 @@ async function saveLoanEdits(){
       term_months:Number($('el-term').value)||1,
       first_payment_date:$('el-first').value||null, due_day:Number($('el-dueday').value)||1,
       loan_type:$('el-type').value, status:$('el-status').value,
-      escrow_structure:$('el-struct').value,
+      escrow_structure:$('el-struct').value, buyer_type:$('el-btype').value,
       monthly_taxes_cents:C('el-tax'), monthly_insurance_cents:C('el-ins'),
       monthly_utilities_cents:C('el-util'), monthly_servicing_cents:C('el-svc'),
       monthly_misc_cents:C('el-misc'), misc_label:$('el-misclbl').value||null,
