@@ -4900,6 +4900,51 @@ app.get('/api/admin/properties/:id/comms', adminOnly, (req, res, next) => {
   } catch (e) { next(e); }
 });
 
+// Clear every conversation filed to a house: calls, call recordings and voicemails,
+// buyer messages (they vanish from the buyer's app too), texts and emails. Owner only,
+// typed confirmation, cannot be undone. Notices and the ledger are the legal and money
+// record and are never touched here. A dated note on the house says what was removed.
+// Recording audio held at Twilio is not deleted — only PorchPay's copy of the call.
+app.post('/api/admin/properties/:id/comms/clear', ownerOnly, (req, res, next) => {
+  const prop = get('SELECT * FROM properties WHERE id=? AND company_id=?', req.params.id, req.companyId);
+  if (!prop) return res.status(404).json({ error: 'Not found' });
+  if (!req.body || req.body.confirm !== 'DELETE') return res.status(400).json({ error: 'Type DELETE to confirm' });
+  const loanIds = all('SELECT id FROM loans WHERE property_id=?', prop.id).map(l => l.id);
+  const inList = loanIds.length ? `(${loanIds.map(() => '?').join(',')})` : '(NULL)';
+  const co = req.companyId;
+  const counts = {};
+  db.exec('BEGIN');
+  try {
+    const sids = all(`SELECT call_sid FROM call_log WHERE company_id=? AND call_sid IS NOT NULL
+      AND (property_id=? OR loan_id IN ${inList})`, co, prop.id, ...loanIds).map(r => r.call_sid);
+    counts.recordings = 0;
+    for (const sid of sids) {
+      counts.recordings += run(`DELETE FROM call_recordings WHERE company_id=? AND call_sid=?`, co, sid).changes;
+    }
+    counts.recordings += run(`DELETE FROM call_recordings WHERE company_id=? AND loan_id IN ${inList}`, co, ...loanIds).changes;
+    counts.calls = run(`DELETE FROM call_log WHERE company_id=? AND (property_id=? OR loan_id IN ${inList})`,
+      co, prop.id, ...loanIds).changes;
+    counts.messages = run(`DELETE FROM messages WHERE loan_id IN ${inList}`, ...loanIds).changes;
+    counts.texts = run('DELETE FROM contact_messages WHERE company_id=? AND property_id=?', co, prop.id).changes;
+    counts.emails = run(`DELETE FROM email_log WHERE company_id=? AND (property_id=? OR loan_id IN ${inList})`,
+      co, prop.id, ...loanIds).changes;
+    run('DELETE FROM comms_seen WHERE property_id=?', prop.id);
+    run('DELETE FROM comms_seen_person WHERE property_id=?', prop.id);
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    run('INSERT INTO notes (company_id, property_id, body, created_by) VALUES (?,?,?,?)', co, prop.id,
+      `All communications on this house were cleared by ${req.user.name} on ${today()}: ` +
+      `${counts.calls} calls, ${counts.recordings} recordings/voicemails, ${counts.messages} buyer messages, ` +
+      `${counts.texts} texts, ${counts.emails} emails (${total} items). Notices and payments were kept.`,
+      req.user.id);
+    db.exec('COMMIT');
+    console.log(`Comms cleared on property ${prop.id} by user ${req.user.id}:`, JSON.stringify(counts));
+    res.json({ ok: true, counts, total });
+  } catch (e) {
+    db.exec('ROLLBACK');
+    next(e);
+  }
+});
+
 // ---------- the communications inbox ----------
 // One place for everything that came in or went out, across every house — because
 // call history filed only under a property is unreachable when the caller matches no

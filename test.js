@@ -3625,6 +3625,35 @@ async function main() {
     x = await req('/api/admin/properties/' + np);
     ok(x.json.loan && x.json.loan.id === nl2, 'the house now shows the new note');
 
+    // Clearing a house's communications: owner only, typed confirmation, notices and
+    // the ledger kept, a note left behind.
+    {
+      const D = require('./db.js');
+      const co = D.get('SELECT company_id FROM properties WHERE id=?', np).company_id;
+      D.run(`INSERT INTO call_log (company_id, direction, mode, counterpart_phone, property_id, status, call_sid)
+        VALUES (?,'in','inbound','+15550001111',?,'completed','CAclear1')`, co, np);
+      D.run(`INSERT INTO call_recordings (company_id, kind, call_sid, recording_sid) VALUES (?,'call','CAclear1','REclear1')`, co);
+      D.run(`INSERT INTO call_recordings (company_id, kind, recording_sid, loan_id) VALUES (?,'voicemail','REclear2',?)`, co, nl);
+      D.run(`INSERT INTO contact_messages (company_id, property_id, direction, phone, body, status)
+        VALUES (?,?,'in','+15550001111','Gate is open','received')`, co, np);
+      D.run(`INSERT INTO email_log (company_id, loan_id, to_address, subject) VALUES (?,?,'ivy.investor@test.com','Hi')`, co, nl);
+      D.run(`INSERT INTO messages (loan_id, sender_user_id, body) VALUES (?, (SELECT tenant_user_id FROM loans WHERE id=?), 'Hello')`, nl, nl);
+      D.run(`INSERT INTO notices (loan_id, type, subject, body) VALUES (?, 'custom', 'Kept notice', 'x')`, nl);
+      const ledgerBefore = D.get(`SELECT COUNT(*) c FROM ledger WHERE loan_id IN (SELECT id FROM loans WHERE property_id=?)`, np).c;
+      x = await req(`/api/admin/properties/${np}/comms/clear`, { method: 'POST', body: JSON.stringify({ confirm: 'yes' }) });
+      ok(x.status === 400, 'clearing communications needs DELETE typed');
+      x = await req(`/api/admin/properties/${np}/comms/clear`, { method: 'POST', body: JSON.stringify({ confirm: 'DELETE' }) });
+      ok(x.status === 200 && x.json.counts.calls >= 1 && x.json.counts.recordings >= 2 && x.json.counts.texts >= 1 &&
+         x.json.counts.emails >= 1 && x.json.counts.messages >= 1, 'calls, recordings, texts, emails and messages cleared');
+      x = await req(`/api/admin/properties/${np}/comms?include=comms`);
+      ok(x.json.events.length === 0, 'the house has no communications left');
+      ok(D.get(`SELECT COUNT(*) c FROM notices WHERE loan_id=? AND subject='Kept notice'`, nl).c === 1, 'notices are kept');
+      ok(D.get(`SELECT COUNT(*) c FROM ledger WHERE loan_id IN (SELECT id FROM loans WHERE property_id=?)`, np).c === ledgerBefore,
+        'the ledger is untouched');
+      ok(D.get(`SELECT COUNT(*) c FROM notes WHERE property_id=? AND body LIKE 'All communications on this house were cleared%'`, np).c === 1,
+        'a note records what was cleared');
+    }
+
     // The new-loan form takes the same options.
     pr = await req('/api/admin/properties', { method: 'POST', body: JSON.stringify({ address: '78 Note Ave', city: 'Flint', state: 'MI' }) });
     x = await req('/api/admin/loans', { method: 'POST', body: JSON.stringify({
