@@ -6358,6 +6358,7 @@ async function openLoan(id){
         <button id="af-payment" onclick="loadActivity(0,'payment')">💵</button>
       </div>
       <div id="act-list"><p class="note">Loading…</p></div>
+      <button class="small warn" style="margin-top:10px" onclick="clearCommsModal(${f.property?f.property.id:0},'${esc(f.property?f.property.address:'')}')">🗑️ Clear all communications</button>
     </div>
   </div>
   <div class="card"><h2>Notices <button class="small" onclick="customNoticeModal()">Send custom notice</button></h2>
@@ -6572,6 +6573,24 @@ async function loadActivity(pid,channel){
   api('/api/admin/comms/seen',{method:'POST',body:JSON.stringify({property_id:Number(pid)})}).catch(()=>{});
   el.innerHTML=`<div class="ios-scroll" id="act-scroll">${iosThread(activityItems(d.events),{names:true,empty:'Nothing yet.'})}</div>`;
   pinThread($('act-scroll'));
+}
+
+function clearCommsModal(pid,addr){
+  if(!pid) return;
+  modal(`<h2 style="color:var(--red)">Clear all communications — ${esc(addr)}</h2>
+    <p class="note" style="margin-bottom:10px">Permanently deletes every call, recording, voicemail, text, email and buyer
+      message on this house. Buyer messages also disappear from the buyer's app. Notices and payments are kept.
+      This cannot be undone. Owner only.</p>
+    <div class="field"><label>Type DELETE to confirm</label><input id="cc-confirm" autocomplete="off"></div>
+    <div id="cc-err" class="err hidden"></div>
+    <button class="primary" style="background:var(--red)" onclick="doClearComms(${pid})">Permanently clear</button>`);
+}
+async function doClearComms(pid){
+  try{
+    const r=await api(`/api/admin/properties/${pid}/comms/clear`,{method:'POST',body:JSON.stringify({confirm:$('cc-confirm').value.trim()})});
+    closeModal(); toast(`Cleared ${r.total} communication${r.total===1?'':'s'}.`);
+    if(ACT_OPEN) loadActivity(pid,'');
+  }catch(e){ $('cc-err').textContent=e.message; $('cc-err').classList.remove('hidden'); }
 }
 
 // The state's late-payment track, drawn as a stepper. Green happened, amber is waiting
