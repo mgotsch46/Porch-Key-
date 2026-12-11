@@ -57,6 +57,9 @@ workflows:
       vars:
         APP_DIR: porchpay
         BUNDLE_ID: com.porchpay.app
+        # The App Store version. Apple closes a version to new TestFlight builds once it
+        # is approved, so raise this after every approval or uploads are refused (90186).
+        APP_VERSION: "1.0.1"
         ICON_SRC: icon-porchpay.png
         SPLASH_BG: "#F7FBF3"
     scripts:
@@ -203,6 +206,13 @@ workflows:
           grep -q "CODE_SIGN_ENTITLEMENTS = App/App.entitlements;" "$PBX" || {
             echo "FATAL: the project does not reference App.entitlements."; exit 1; }
           agvtool new-version -all $BUILD_NUMBER
+          # Marketing version (CFBundleShortVersionString). Capacitor generates 1.0.
+          sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $APP_VERSION;/g" "$PBX"
+          agvtool new-marketing-version "$APP_VERSION"
+          echo "--- version, as it will be uploaded ---"
+          grep -o 'MARKETING_VERSION = [^;]*;' "$PBX" | sort -u
+          grep -q "MARKETING_VERSION = $APP_VERSION;" "$PBX" || {
+            echo "FATAL: MARKETING_VERSION is not $APP_VERSION."; exit 1; }
           # Capacitor 8 builds iOS with Swift Package Manager, not CocoaPods. There is
           # no Podfile and no App.xcworkspace any more — only App.xcodeproj beside a
           # CapApp-SPM package. Asking for a workspace that no longer exists fails the
@@ -251,6 +261,9 @@ workflows:
       vars:
         APP_DIR: porchpay-admin
         BUNDLE_ID: com.porchpay.admin
+        # The App Store version. Apple closes a version to new TestFlight builds once it
+        # is approved, so raise this after every approval or uploads are refused (90186).
+        APP_VERSION: "1.0.1"
         ICON_SRC: icon-porchpay-admin.png
         SPLASH_BG: "#16220D"
     scripts:
@@ -397,6 +410,13 @@ workflows:
           grep -q "CODE_SIGN_ENTITLEMENTS = App/App.entitlements;" "$PBX" || {
             echo "FATAL: the project does not reference App.entitlements."; exit 1; }
           agvtool new-version -all $BUILD_NUMBER
+          # Marketing version (CFBundleShortVersionString). Capacitor generates 1.0.
+          sed -i '' "s/MARKETING_VERSION = [^;]*;/MARKETING_VERSION = $APP_VERSION;/g" "$PBX"
+          agvtool new-marketing-version "$APP_VERSION"
+          echo "--- version, as it will be uploaded ---"
+          grep -o 'MARKETING_VERSION = [^;]*;' "$PBX" | sort -u
+          grep -q "MARKETING_VERSION = $APP_VERSION;" "$PBX" || {
+            echo "FATAL: MARKETING_VERSION is not $APP_VERSION."; exit 1; }
           # Capacitor 8 builds iOS with Swift Package Manager, not CocoaPods. There is
           # no Podfile and no App.xcworkspace any more — only App.xcodeproj beside a
           # CapApp-SPM package. Asking for a workspace that no longer exists fails the
