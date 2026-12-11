@@ -1394,6 +1394,83 @@ async function main() {
     ok(r.json.some(u => u.email === 'ghost@test.com'), 'the buyer account survives, to be archived separately if fake');
   }
 
+  console.log('— purging a house with calls, texts, edited payments and receipts');
+  {
+    // The shape of a real house: an edited payment (ledger_audit), calls and a voicemail,
+    // vendor texts, an email filed to the house, a cost and an expense with receipts.
+    // Every one of those points at the house or its loan, so a purge that misses one
+    // fails at the database. It must either take everything or change nothing.
+    const D = require('./db.js');
+    const hp = await req('/api/admin/properties', { method: 'POST', body: JSON.stringify({ address: '1 Real House Rd', city: 'Flint', state: 'MI', zip: '48503' }) });
+    const hpid = hp.json.id;
+    const co = D.get('SELECT company_id FROM properties WHERE id=?', hpid).company_id;
+    const ht = await req('/api/admin/tenants', { method: 'POST', body: JSON.stringify({ name: 'Real Buyer', email: 'realhouse@test.com' }) });
+    const hl = await req('/api/admin/loans', { method: 'POST', body: JSON.stringify({
+      property_id: hpid, tenant_user_id: ht.json.id, loan_type: 'land_contract',
+      sale_price_cents: 5000000, principal_cents: 5000000, interest_rate_bps: 900, term_months: 240,
+      first_payment_date: '2026-06-01' }) });
+    const hlid = hl.json.loan.id;
+    await req(`/api/admin/loans/${hlid}/payments`, { method: 'POST', body: JSON.stringify({ amount_cents: 60000, method: 'cash' }) });
+    const pay = D.get(`SELECT id FROM ledger WHERE loan_id=? AND type='payment'`, hlid);
+    r = await req('/api/admin/ledger/' + pay.id, { method: 'PUT', body: JSON.stringify({ amount_cents: 61000, reason: 'typo' }) });
+    ok(r.status === 200 && D.get('SELECT COUNT(*) c FROM ledger_audit WHERE loan_id=?', hlid).c > 0, 'the payment edit is in the change history');
+    D.run(`INSERT INTO call_log (company_id, direction, mode, counterpart_phone, property_id, loan_id, status, call_sid)
+      VALUES (?,'in','inbound','+15550002222',?,?,'completed','CApurge1')`, co, hpid, hlid);
+    D.run(`INSERT INTO call_recordings (company_id, kind, call_sid, recording_sid, loan_id) VALUES (?,'voicemail','CApurge1','REpurge1',?)`, co, hlid);
+    D.run(`INSERT INTO contact_messages (company_id, property_id, direction, phone, body, status)
+      VALUES (?,?,'in','+15550002222','On my way','received')`, co, hpid);
+    D.run(`INSERT INTO email_log (company_id, property_id, to_address, subject) VALUES (?,?,'bog@test.com','Photos')`, co, hpid);
+    D.run(`INSERT INTO unapplied_allocations (loan_id, total_cents) VALUES (?, 0)`, hlid);
+    const b64 = Buffer.from('%PDF-1.4 receipt').toString('base64');
+    let d = await req('/api/admin/documents', { method: 'POST', body: JSON.stringify({
+      filename: 'cost.pdf', mime: 'application/pdf', data_base64: b64, property_id: hpid, category: 'other' }) });
+    const costDoc = d.json.id || (d.json.document && d.json.document.id);
+    D.run(`INSERT INTO property_costs (company_id, property_id, category, description, amount_cents, document_id)
+      VALUES (?,?,'rehab','Roof',100000,?)`, co, hpid, costDoc);
+    d = await req('/api/admin/documents', { method: 'POST', body: JSON.stringify({
+      filename: 'expense.pdf', mime: 'application/pdf', data_base64: b64, property_id: hpid, category: 'other' }) });
+    const expDoc = d.json.id || (d.json.document && d.json.document.id);
+    D.run(`INSERT INTO expenses (company_id, property_id, document_id, description, amount_cents, status)
+      VALUES (?,?,?,'Home Depot',4200,'assigned')`, co, hpid, expDoc);
+
+    r = await req('/api/admin/properties/' + hpid, { method: 'DELETE', body: JSON.stringify({ purge: true, confirm: 'DELETE EVERYTHING' }) });
+    ok(r.status === 200 && r.json.purged, 'a real house purges completely: ' + (r.json.error || 'ok'));
+    ok((await req('/api/admin/properties/' + hpid)).status === 404, 'the house is gone');
+    ok(!D.get('SELECT id FROM loans WHERE id=?', hlid), 'its loan is gone');
+    for (const [tbl, col, v] of [['call_log', 'property_id', hpid], ['contact_messages', 'property_id', hpid],
+        ['email_log', 'property_id', hpid], ['ledger_audit', 'loan_id', hlid], ['call_recordings', 'loan_id', hlid],
+        ['unapplied_allocations', 'loan_id', hlid], ['ledger', 'loan_id', hlid]]) {
+      ok(D.get(`SELECT COUNT(*) c FROM ${tbl} WHERE ${col}=?`, v).c === 0, `no ${tbl} rows are left behind`);
+    }
+    const exp = D.get(`SELECT * FROM expenses WHERE description='Home Depot' AND company_id=?`, co);
+    ok(exp && exp.property_id === null && exp.document_id === expDoc && D.get('SELECT id FROM documents WHERE id=?', expDoc),
+      'an expense survives, unassigned, with its receipt still attached');
+    ok(JSON.stringify((await req('/api/admin/books')).json.trial_balance.balanced) === 'true', 'the books still balance');
+    const bk = D.get(`SELECT stored_name FROM documents WHERE title LIKE 'Backup — purged property 1 Real House Rd%'`);
+    ok(bk, 'a backup of the purged house is filed');
+  }
+
+  console.log('— a purge that cannot finish changes nothing');
+  {
+    // Simulate a table nobody added to the purge: a row that still points at the house
+    // after everything else is gone. The purge must fail cleanly, with every row intact.
+    const D = require('./db.js');
+    const xp = await req('/api/admin/properties', { method: 'POST', body: JSON.stringify({ address: '2 Half Gone Ln', city: 'Flint', state: 'MI', zip: '48503' }) });
+    const xpid = xp.json.id;
+    const xl = await req('/api/admin/loans', { method: 'POST', body: JSON.stringify({
+      property_id: xpid, sale_price_cents: 1000000, principal_cents: 1000000, interest_rate_bps: 900, term_months: 120,
+      first_payment_date: '2026-06-01' }) });
+    const xlid = xl.json.loan.id;
+    await req(`/api/admin/loans/${xlid}/payments`, { method: 'POST', body: JSON.stringify({ amount_cents: 20000, method: 'cash' }) });
+    D.db.exec('CREATE TABLE IF NOT EXISTS zz_unknown_child (id INTEGER PRIMARY KEY, property_id INTEGER REFERENCES properties(id))');
+    D.run('INSERT INTO zz_unknown_child (property_id) VALUES (?)', xpid);
+    r = await req('/api/admin/properties/' + xpid, { method: 'DELETE', body: JSON.stringify({ purge: true, confirm: 'DELETE EVERYTHING' }) });
+    ok(r.status >= 400, 'the purge refuses rather than half-finishing');
+    ok(D.get('SELECT id FROM loans WHERE id=?', xlid) && D.get(`SELECT COUNT(*) c FROM ledger WHERE loan_id=?`, xlid).c > 0,
+      'the loan and its payments are all still there');
+    D.run('DELETE FROM zz_unknown_child'); D.db.exec('DROP TABLE zz_unknown_child');
+  }
+
   console.log('— recurring costs');
   {
     const rp = await req('/api/admin/properties', { method: 'POST', body: JSON.stringify({ address: '5 Repeat Rd', city: 'Flint', state: 'MI', zip: '48503' }) });

@@ -2411,6 +2411,98 @@ app.post('/api/admin/properties/:id/restore', adminOnly, (req, res) => {
   res.json({ ok: true });
 });
 
+// ---------- purging: one routine for a whole house or a single loan ----------
+// Foreign keys are enforced, so every row that points at a loan or a house has to go
+// before the loan or house can. This deletes all of them, inside the caller's
+// transaction with foreign-key checks deferred to COMMIT: order stops mattering, and a
+// table this list misses makes the COMMIT fail and the whole purge roll back, instead
+// of leaving payments deleted under a loan that still exists. Whole journal entries go
+// together (both sides), so the books still balance. A receipt an expense still uses is
+// kept, unfiled. Returns the stored file names to unlink once the COMMIT has succeeded.
+const LOAN_CHILD_TABLES = ['ledger', 'ledger_audit', 'notices', 'charges', 'messages',
+  'escrow_disbursements', 'escrow_analyses', 'escrow_items', 'payoff_quotes', 'cash_slips',
+  'invitations', 'autopay', 'email_log', 'tasks', 'notes', 'call_log', 'call_recordings',
+  'unapplied_allocations'];
+const PROPERTY_CHILD_TABLES = ['call_log', 'contact_messages', 'email_log', 'tasks', 'notes',
+  'property_contacts', 'property_costs', 'recurring_costs', 'comms_seen', 'comms_seen_person'];
+const sqlIdList = (ids) => ids.length ? `(${ids.map(Number).join(',')})` : '(NULL)';
+function purgeScope({ companyId, propertyId, loanIds, pmlIds, wholeProperty }) {
+  const IN = sqlIdList;
+  const L = IN(loanIds), P = IN(pmlIds), pid = Number(propertyId);
+  const tagged = `loan_id IN ${L} OR pml_loan_id IN ${P}${wholeProperty ? ` OR property_id=${pid}` : ''}`;
+  const entries = all(`SELECT id FROM journal_entries WHERE ${tagged}
+    OR id IN (SELECT entry_id FROM journal_lines WHERE ${tagged})`).map(r => r.id);
+  const docWhere = wholeProperty ? `loan_id IN ${L} OR property_id=${pid}` : `loan_id IN ${L}`;
+  const callWhere = wholeProperty ? `loan_id IN ${L} OR property_id=${pid}` : `loan_id IN ${L}`;
+  return { L, P, pid, entries, E: IN(entries), docWhere, callWhere };
+}
+function purgeBackup(opts) {
+  const { L, P, pid, E, docWhere, callWhere } = purgeScope(opts);
+  const out = {
+    loans: all(`SELECT * FROM loans WHERE id IN ${L}`),
+    pml_loans: all(`SELECT * FROM pml_loans WHERE id IN ${P}`),
+    pml_ledger: all(`SELECT * FROM pml_ledger WHERE pml_loan_id IN ${P}`),
+    journal_entries: all(`SELECT * FROM journal_entries WHERE id IN ${E}`),
+    journal_lines: all(`SELECT * FROM journal_lines WHERE entry_id IN ${E}`),
+    documents: all(`SELECT * FROM documents WHERE ${docWhere}`),
+  };
+  for (const t of LOAN_CHILD_TABLES) out[t] = all(`SELECT * FROM ${t} WHERE loan_id IN ${L}`);
+  if (opts.wholeProperty) {
+    out.property = get('SELECT * FROM properties WHERE id=?', pid);
+    for (const t of PROPERTY_CHILD_TABLES) out[t] = all(`SELECT * FROM ${t} WHERE property_id=?`, pid);
+  }
+  out.call_log = all(`SELECT * FROM call_log WHERE ${callWhere}`);
+  return out;
+}
+function purgeRows(opts) {
+  const { companyId, wholeProperty } = opts;
+  const { L, P, pid, E, docWhere, callWhere } = purgeScope(opts);
+  // Recordings hang off a call by its Twilio sid as well as by loan.
+  const sids = all(`SELECT call_sid FROM call_log WHERE company_id=? AND call_sid IS NOT NULL AND (${callWhere})`, companyId)
+    .map(r => r.call_sid);
+  for (const sid of sids) run('DELETE FROM call_recordings WHERE company_id=? AND call_sid=?', companyId, sid);
+  run(`DELETE FROM journal_lines WHERE entry_id IN ${E}`);
+  run(`DELETE FROM journal_entries WHERE id IN ${E}`);
+  for (const t of LOAN_CHILD_TABLES) run(`DELETE FROM ${t} WHERE loan_id IN ${L}`);
+  // Documents: a receipt an expense still points at stays, unfiled; the rest go.
+  run(`UPDATE documents SET loan_id=NULL, property_id=NULL
+       WHERE (${docWhere}) AND id IN (SELECT document_id FROM expenses WHERE document_id IS NOT NULL)`);
+  const docs = all(`SELECT id, stored_name FROM documents WHERE ${docWhere}`);
+  const D = sqlIdList(docs.map(d => d.id));
+  run(`UPDATE property_costs SET document_id=NULL WHERE document_id IN ${D}`);
+  run(`UPDATE escrow_disbursements SET receipt_document_id=NULL WHERE receipt_document_id IN ${D}`);
+  run(`DELETE FROM documents WHERE id IN ${D}`);
+  if (wholeProperty) {
+    for (const t of PROPERTY_CHILD_TABLES) run(`DELETE FROM ${t} WHERE property_id=?`, pid);
+    run(`DELETE FROM pml_ledger WHERE pml_loan_id IN ${P}`);
+    run('DELETE FROM pml_loans WHERE property_id=?', pid);
+    run("UPDATE expenses SET property_id=NULL, status='unassigned' WHERE property_id=?", pid);
+    run('DELETE FROM loans WHERE property_id=?', pid);
+    run('DELETE FROM properties WHERE id=?', pid);
+  } else {
+    run(`DELETE FROM loans WHERE id IN ${L}`);
+  }
+  return docs.map(d => d.stored_name).filter(Boolean);
+}
+// Run a purge as one transaction with foreign keys checked at the end. On any failure
+// nothing is changed and the error says so.
+function inPurgeTransaction(fn) {
+  db.exec('BEGIN');
+  db.exec('PRAGMA defer_foreign_keys = ON');
+  let files;
+  try {
+    files = fn();
+    db.exec('COMMIT');
+  } catch (e) {
+    try { db.exec('ROLLBACK'); } catch {}
+    console.error('Purge rolled back:', e.message);
+    const err = new Error(`The delete could not finish, so nothing was deleted (${e.message}).`);
+    err.status = 409;
+    throw err;
+  }
+  for (const f of files || []) { try { fs.unlinkSync(path.join(UPLOAD_DIR, f)); } catch {} }
+}
+
 // What a house is carrying, so a delete can refuse for a reason rather than just refusing.
 function propertyTies(id) {
   const c = (sql, ...a) => get(sql, ...a).c;
@@ -2467,62 +2559,28 @@ app.delete('/api/admin/properties/:id', adminOnly, (req, res, next) => {
       if (req.user.role !== 'owner') return res.status(403).json({ error: 'Only the owner can purge a property with money against it' });
       if (req.body.confirm !== 'DELETE EVERYTHING') return res.status(400).json({ error: 'Type DELETE EVERYTHING to confirm' });
 
-      const loans = all('SELECT * FROM loans WHERE property_id=?', p.id);
-      const pmls = all('SELECT * FROM pml_loans WHERE property_id=?', p.id);
-      const loanIds = loans.map(l => l.id);
-      const inLoans = loanIds.length ? `(${loanIds.join(',')})` : '(NULL)';
-      const pmlIds = pmls.map(l => l.id);
-      const inPmls = pmlIds.length ? `(${pmlIds.join(',')})` : '(NULL)';
+      const loanIds = all('SELECT id FROM loans WHERE property_id=?', p.id).map(l => l.id);
+      const pmlIds = all('SELECT id FROM pml_loans WHERE property_id=?', p.id).map(l => l.id);
+      const scope = { companyId: req.companyId, propertyId: p.id, loanIds, pmlIds, wholeProperty: true };
 
       // Everything first, into one backup filed as a company document.
-      const backup = {
-        purged_at: new Date().toISOString(), purged_by: req.user.email,
-        property: p, loans, pml_loans: pmls,
-        pml_ledger: all(`SELECT * FROM pml_ledger WHERE pml_loan_id IN ${inPmls}`),
-        journal_entries: all(`SELECT * FROM journal_entries WHERE property_id=? OR loan_id IN ${inLoans} OR pml_loan_id IN ${inPmls}`, p.id),
-        costs: all('SELECT * FROM property_costs WHERE property_id=?', p.id),
-        recurring_costs: all('SELECT * FROM recurring_costs WHERE property_id=?', p.id),
-        contacts: all('SELECT * FROM property_contacts WHERE property_id=?', p.id),
-        tasks: all('SELECT * FROM tasks WHERE property_id=? OR loan_id IN ' + inLoans, p.id),
-        notes: all('SELECT * FROM notes WHERE property_id=? OR loan_id IN ' + inLoans, p.id),
-        documents: all('SELECT * FROM documents WHERE property_id=? OR loan_id IN ' + inLoans, p.id),
-      };
-      for (const tbl of ['ledger', 'notices', 'charges', 'messages', 'escrow_items', 'escrow_analyses',
-                         'escrow_disbursements', 'payoff_quotes', 'cash_slips', 'invitations', 'autopay', 'email_log']) {
-        backup[tbl] = all(`SELECT * FROM ${tbl} WHERE loan_id IN ${inLoans}`);
-      }
+      const backup = { purged_at: new Date().toISOString(), purged_by: req.user.email, ...purgeBackup(scope) };
       const stored = crypto.randomUUID() + '.json';
       fs.writeFileSync(path.join(UPLOAD_DIR, stored), JSON.stringify(backup, null, 2));
-      run(`INSERT INTO documents (company_id, kind, category, title, filename, stored_name, mime, visible_to_tenant)
-           VALUES (?,?,?,?,?,?,?,0)`,
-        req.companyId, 'other', 'private',
-        `Backup — purged property ${p.address || ('#' + p.id)} (${new Date().toISOString().slice(0, 10)})`,
-        `purged-property-${p.id}.json`, stored, 'application/json');
-
-      // The removal: journal first (lines with their entries), then every loan child,
-      // then the loans, the lender loans, the property attachments, the property.
-      run(`DELETE FROM journal_lines WHERE entry_id IN
-             (SELECT id FROM journal_entries WHERE property_id=? OR loan_id IN ${inLoans} OR pml_loan_id IN ${inPmls})`, p.id);
-      run(`DELETE FROM journal_entries WHERE property_id=? OR loan_id IN ${inLoans} OR pml_loan_id IN ${inPmls}`, p.id);
-      for (const tbl of ['ledger', 'notices', 'charges', 'messages', 'escrow_items', 'escrow_analyses',
-                         'escrow_disbursements', 'payoff_quotes', 'cash_slips', 'invitations', 'autopay', 'email_log',
-                         'tasks', 'notes']) {
-        run(`DELETE FROM ${tbl} WHERE loan_id IN ${inLoans}`);
+      try {
+        inPurgeTransaction(() => {
+          run(`INSERT INTO documents (company_id, kind, category, title, filename, stored_name, mime, visible_to_tenant)
+               VALUES (?,?,?,?,?,?,?,0)`,
+            req.companyId, 'other', 'private',
+            `Backup — purged property ${p.address || ('#' + p.id)} (${new Date().toISOString().slice(0, 10)})`,
+            `purged-property-${p.id}.json`, stored, 'application/json');
+          return purgeRows(scope);
+        });
+      } catch (e) {
+        try { fs.unlinkSync(path.join(UPLOAD_DIR, stored)); } catch {}
+        return res.status(e.status || 500).json({ error: e.message });
       }
-      for (const d of all(`SELECT * FROM documents WHERE property_id=? OR loan_id IN ${inLoans}`, p.id)) {
-        try { fs.unlinkSync(path.join(UPLOAD_DIR, d.stored_name)); } catch {}
-        run('DELETE FROM documents WHERE id=?', d.id);
-      }
-      run(`DELETE FROM pml_ledger WHERE pml_loan_id IN ${inPmls}`);
-      run(`DELETE FROM pml_loans WHERE property_id=?`, p.id);
-      run(`DELETE FROM loans WHERE property_id=?`, p.id);
-      run('DELETE FROM property_costs WHERE property_id=?', p.id);
-      run('DELETE FROM recurring_costs WHERE property_id=?', p.id);
-      run('UPDATE expenses SET property_id=NULL, status=\'unassigned\' WHERE property_id=?', p.id);
-      run('DELETE FROM property_contacts WHERE property_id=?', p.id);
-      run('DELETE FROM tasks WHERE property_id=?', p.id);
-      run('DELETE FROM notes WHERE property_id=?', p.id);
-      run('DELETE FROM properties WHERE id=?', p.id);
+      console.log(`Property ${p.id} (${p.address}) purged by user ${req.user.id}`);
       return res.json({ ok: true, purged: true });
     }
     // Safe to remove financially — but "safe" is not the same as "worthless". Costs,
@@ -2551,14 +2609,14 @@ app.delete('/api/admin/properties/:id', adminOnly, (req, res, next) => {
         `Backup — deleted property ${p.address || ('#' + p.id)} (${new Date().toISOString().slice(0, 10)})`,
         `deleted-property-${p.id}.json`, stored, 'application/json');
     }
-    run('DELETE FROM property_costs WHERE property_id=?', p.id);
-    run('DELETE FROM recurring_costs WHERE property_id=?', p.id);
-    run('UPDATE expenses SET property_id=NULL, status=\'unassigned\' WHERE property_id=?', p.id);
-    run('DELETE FROM property_contacts WHERE property_id=?', p.id);
-    run('DELETE FROM tasks WHERE property_id=?', p.id);
-    run('DELETE FROM notes WHERE property_id=?', p.id);
-    run('DELETE FROM documents WHERE property_id=?', p.id);
-    run('DELETE FROM properties WHERE id=?', p.id);
+    // Same routine as the purge, with no loans in scope; the document files are kept on
+    // disk (the backup names them), so nothing is unlinked.
+    try {
+      inPurgeTransaction(() => {
+        purgeRows({ companyId: req.companyId, propertyId: p.id, loanIds: [], pmlIds: [], wholeProperty: true });
+        return [];
+      });
+    } catch (e) { return res.status(e.status || 500).json({ error: e.message }); }
     res.json({ ok: true, backed_up: hasAnything });
   } catch (e) { next(e); }
 });
@@ -7615,30 +7673,21 @@ app.delete('/api/admin/loans/:id', adminOnly, (req, res, next) => {
     const t = loanTies(loan.id);
     const hasHistory = !!(t.ledger || t.journal_entries || t.notices);
 
-    // Every table that references loans(id). Foreign keys are enforced, so any child
-    // row left behind turns the delete into "FOREIGN KEY constraint failed" — an error
-    // that names nothing. One list, used by both delete paths, so a new table with a
-    // loan_id gets added HERE or the delete breaks loudly in tests.
-    const LOAN_CHILDREN = ['journal-special', 'ledger', 'notices', 'charges', 'messages',
-      'escrow_items', 'escrow_analyses', 'escrow_disbursements', 'payoff_quotes',
-      'cash_slips', 'invitations', 'autopay', 'email_log', 'tasks', 'notes'];
-    const clearChildren = () => {
-      run('DELETE FROM journal_lines WHERE entry_id IN (SELECT id FROM journal_entries WHERE loan_id=?)', loan.id);
-      run('DELETE FROM journal_entries WHERE loan_id=?', loan.id);
-      for (const tbl of LOAN_CHILDREN.slice(1)) run(`DELETE FROM ${tbl} WHERE loan_id=?`, loan.id);
-      // Documents uploaded to the loan: the purge removes them (they are in the backup);
-      // the light delete keeps the files but re-files them on the property.
-    };
+    const scope = { companyId: req.companyId, propertyId: loan.property_id, loanIds: [loan.id], pmlIds: [], wholeProperty: false };
 
     if (!hasHistory) {
       if (b.confirm !== 'DELETE') return res.status(400).json({ error: 'Type DELETE to confirm' });
-      clearChildren();
-      run('UPDATE documents SET loan_id=NULL, property_id=COALESCE(property_id, ?) WHERE loan_id=?', loan.property_id, loan.id);
-      run('DELETE FROM loans WHERE id=?', loan.id);
+      try {
+        inPurgeTransaction(() => {
+          // The light delete keeps the loan's documents, re-filed on the property.
+          run('UPDATE documents SET loan_id=NULL, property_id=COALESCE(property_id, ?) WHERE loan_id=?', loan.property_id, loan.id);
+          purgeRows(scope);
+          return [];
+        });
+      } catch (e) { return res.status(e.status || 500).json({ error: e.message }); }
       unstampSoldIfNoLoans(loan.property_id);
       return res.json({ ok: true });
     }
-
     // History exists. Without the purge flag, describe what is here and how to proceed —
     // the same refusal as before, now with the door named.
     if (!b.purge) {
@@ -7661,42 +7710,23 @@ app.delete('/api/admin/loans/:id', adminOnly, (req, res, next) => {
     // The backup first: every row this purge is about to remove, in one JSON file,
     // filed on the property where the loan lived. If the purge turns out to be a
     // mistake, the numbers still exist somewhere a human can read them.
-    const backup = {
-      purged_at: new Date().toISOString(), purged_by: req.user.email,
-      loan,
-      ledger: all('SELECT * FROM ledger WHERE loan_id=?', loan.id),
-      notices: all('SELECT * FROM notices WHERE loan_id=?', loan.id),
-      charges: all('SELECT * FROM charges WHERE loan_id=?', loan.id),
-      escrow_items: all('SELECT * FROM escrow_items WHERE loan_id=?', loan.id),
-      payoff_quotes: all('SELECT * FROM payoff_quotes WHERE loan_id=?', loan.id),
-      messages: all('SELECT * FROM messages WHERE loan_id=?', loan.id),
-      escrow_analyses: all('SELECT * FROM escrow_analyses WHERE loan_id=?', loan.id),
-      escrow_disbursements: all('SELECT * FROM escrow_disbursements WHERE loan_id=?', loan.id),
-      cash_slips: all('SELECT * FROM cash_slips WHERE loan_id=?', loan.id),
-      autopay: all('SELECT * FROM autopay WHERE loan_id=?', loan.id),
-      tasks: all('SELECT * FROM tasks WHERE loan_id=?', loan.id),
-      notes: all('SELECT * FROM notes WHERE loan_id=?', loan.id),
-      email_log: all('SELECT * FROM email_log WHERE loan_id=?', loan.id),
-      journal_entries: all('SELECT * FROM journal_entries WHERE loan_id=?', loan.id),
-      journal_lines: all('SELECT * FROM journal_lines WHERE loan_id=? OR entry_id IN (SELECT id FROM journal_entries WHERE loan_id=?)', loan.id, loan.id),
-      documents: all('SELECT id, filename, category, title, created_at FROM documents WHERE loan_id=?', loan.id),
-    };
+    const backup = { purged_at: new Date().toISOString(), purged_by: req.user.email, loan, ...purgeBackup(scope) };
     const stored = crypto.randomUUID() + '.json';
     fs.writeFileSync(path.join(UPLOAD_DIR, stored), JSON.stringify(backup, null, 2));
-    run(`INSERT INTO documents (company_id, loan_id, property_id, kind, category, title, filename, stored_name, mime, visible_to_tenant)
-         VALUES (?,?,?,?,?,?,?,?,?,0)`,
-      loan.company_id, null, loan.property_id, 'other', 'private',
-      `Backup — purged loan #${loan.id} (${new Date().toISOString().slice(0, 10)})`,
-      `purged-loan-${loan.id}.json`, stored, 'application/json');
-
-    // Now the removal, children before parent. Journal lines go with their entries so
-    // the books stay balanced — both sides of every entry leave together.
-    clearChildren();
-    for (const d of all('SELECT * FROM documents WHERE loan_id=?', loan.id)) {
-      try { fs.unlinkSync(path.join(UPLOAD_DIR, d.stored_name)); } catch {}
-      run('DELETE FROM documents WHERE id=?', d.id);
+    try {
+      inPurgeTransaction(() => {
+        run(`INSERT INTO documents (company_id, loan_id, property_id, kind, category, title, filename, stored_name, mime, visible_to_tenant)
+             VALUES (?,?,?,?,?,?,?,?,?,0)`,
+          loan.company_id, null, loan.property_id, 'other', 'private',
+          `Backup — purged loan #${loan.id} (${new Date().toISOString().slice(0, 10)})`,
+          `purged-loan-${loan.id}.json`, stored, 'application/json');
+        // Children before parent, both sides of every journal entry together.
+        return purgeRows(scope);
+      });
+    } catch (e) {
+      try { fs.unlinkSync(path.join(UPLOAD_DIR, stored)); } catch {}
+      return res.status(e.status || 500).json({ error: e.message });
     }
-    run('DELETE FROM loans WHERE id=?', loan.id);
     unstampSoldIfNoLoans(loan.property_id);
     res.json({ ok: true, purged: true, backup: `Backup filed on the property's documents` });
   } catch (e) { next(e); }
