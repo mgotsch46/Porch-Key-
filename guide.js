@@ -134,7 +134,10 @@ const money = (c) => '$' + (c / 100).toLocaleString('en-US', { minimumFractionDi
 // ---------- the document ----------
 function render({ company, loan, property, tenant, logo }) {
   const city = cityFor(property);
-  const piti = (loan.escrow_structure || 'piti') !== 'pit';
+  // PITI escrows taxes and insurance, PIT escrows taxes, P&I escrows nothing.
+  const structure = ['pit', 'pi'].includes(loan.escrow_structure) ? loan.escrow_structure : 'piti';
+  const piti = structure === 'piti';
+  const pi = structure === 'pi';
   const servicer = (company && (company.mgmt_company_name || company.name)) || 'SAA Property Management, LLC';
   const trust = (property && property.trust_name) || servicer;
   const lossAddr = [company && company.mailing_address, company && company.mailing_city,
@@ -142,7 +145,7 @@ function render({ company, loan, property, tenant, logo }) {
   const grace = Number(loan.grace_days) || 0;
   const dueDay = Number(loan.due_day) || 1;
   const ord = (n) => n + ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10 > 3 || (n % 100 >= 11 && n % 100 <= 13) ? 0 : n % 10] || 'th');
-  const structureName = piti ? 'PITI' : 'PIT';
+  const structureName = { piti: 'PITI', pit: 'PIT', pi: 'P&I' }[structure];
 
   const d = new pdfDoc.Doc({
     title: 'Welcome to Homeownership',
@@ -174,9 +177,14 @@ function render({ company, loan, property, tenant, logo }) {
       `itself. Your furniture, electronics, clothing, and valuables are NOT covered. A personal property (renters-` +
       `style) policy is inexpensive and strongly encouraged — talk to any insurance agent.`);
   } else {
-    check(`Obtain full replacement cost homeowners insurance on your property. Your loan is structured as PIT — ` +
+    check(`Obtain full replacement cost homeowners insurance on your property. Your loan is structured as ${structureName} — ` +
       `insurance is NOT included in your monthly loan payment. You pay your insurance premiums directly to your ` +
       `agent, and a lapse in coverage violates your loan agreement.`);
+  }
+  if (pi) {
+    check('Set up your property tax payments. Your loan is structured as P&I — property taxes are NOT included ' +
+      'in your monthly loan payment. You pay the summer and winter tax bills directly to the city or township ' +
+      `by their due dates, and send ${servicer} proof of payment. Unpaid taxes violate your loan agreement.`);
   }
   d.space(3);
   if (!piti) {
@@ -241,6 +249,10 @@ function render({ company, loan, property, tenant, logo }) {
       `portions are held in escrow and paid on your behalf by ${servicer}. The insurance is the seller's policy ` +
       'on the home itself — you pay your share monthly as part of this payment. It does not cover your personal ' +
       'belongings; see the insurance section below.');
+  } else if (pi) {
+    p('Principal and interest only — called P&I. Nothing is held in escrow. Property taxes and homeowners ' +
+      'insurance are NOT included — you pay your tax bills directly to the city or township and your insurance ' +
+      'directly to your agent.');
   } else {
     p('Principal, interest, and property taxes — called PIT. The tax portion is held in escrow and paid on your ' +
       `behalf by ${servicer}. Homeowners insurance is NOT included — you pay your insurance directly to your agent.`);
@@ -249,13 +261,23 @@ function render({ company, loan, property, tenant, logo }) {
   // ---- taxes ----
   if (city) {
     H(`HOW PROPERTY TAXES WORK IN ${city.label.toUpperCase()}`);
-    p('Your property taxes are collected through your monthly loan payment and held in escrow. ' +
-      `${servicer} pays your tax bills directly on your behalf — you do not send a separate check to the city.`);
+    if (pi) {
+      p('Your property taxes are NOT part of your monthly loan payment. You pay each tax bill yourself, ' +
+        `directly to the city or township, and send ${servicer} a copy of the receipt.`);
+    } else {
+      p('Your property taxes are collected through your monthly loan payment and held in escrow. ' +
+        `${servicer} pays your tax bills directly on your behalf — you do not send a separate check to the city.`);
+    }
     d.space(3);
     sub('SUMMER TAX BILL'); p(city.taxes.summer); d.space(2);
     sub('WINTER TAX BILL'); p(city.taxes.winter); d.space(3);
-    p('Your escrow account handles this. You may receive a copy of the tax bill in the mail — keep it for your ' +
-      'records. The payment is already being taken care of.');
+    if (pi) {
+      p('Mark both due dates on your calendar and set the money aside each month so the bill is never a ' +
+        'surprise. Late taxes add penalties and interest, and unpaid taxes can cost you the home.');
+    } else {
+      p('Your escrow account handles this. You may receive a copy of the tax bill in the mail — keep it for your ' +
+        'records. The payment is already being taken care of.');
+    }
   }
 
   // ---- insurance ----
@@ -300,7 +322,7 @@ function render({ company, loan, property, tenant, logo }) {
   H('SET A HOUSEHOLD BUDGET');
   p('Owning a home costs more than your loan payment alone. Plan for all of these:');
   d.space(2);
-  sub('MONTHLY FIXED'); p(`Loan payment (${structureName}), internet, trash${piti ? '' : ', homeowners insurance'}`);
+  sub('MONTHLY FIXED'); p(`Loan payment (${structureName}), internet, trash${piti ? '' : ', homeowners insurance'}${pi ? ', property taxes (set aside monthly for the summer and winter bills)' : ''}`);
   sub('MONTHLY VARIABLE'); p('Gas, electric, water, phone, groceries, transportation');
   sub('SEASONAL COSTS'); p('Lawn care, snow removal, higher winter heating bills');
   sub('MAINTENANCE FUND'); p('Set aside 1% of your home\'s value per year for repairs and upkeep');

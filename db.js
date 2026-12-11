@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS loans (
   property_id INTEGER NOT NULL REFERENCES properties(id),
   tenant_user_id INTEGER REFERENCES users(id),
   loan_type TEXT NOT NULL DEFAULT 'land_contract'
-    CHECK (loan_type IN ('agreement_for_deed','land_contract','land_trust_beneficial_interest')),
+    CHECK (loan_type IN ('agreement_for_deed','land_contract','land_trust_beneficial_interest','mortgage_note')),
   status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','paid_off','default','cancelled')),
   -- Terms (money in cents)
   sale_price_cents INTEGER NOT NULL,
@@ -1144,7 +1144,47 @@ addColumnIfMissing('loans', 'contract_date', 'TEXT');
 // How the payment is structured: PITI escrows taxes and insurance; PIT escrows taxes
 // only and the buyer pays insurance directly. The welcome guide, and eventually every
 // buyer-facing explanation of the payment, reads this rather than guessing.
-addColumnIfMissing('loans', 'escrow_structure', "TEXT NOT NULL DEFAULT 'piti' CHECK (escrow_structure IN ('pit','piti'))");
+// P&I is the third structure: nothing escrowed, the buyer pays taxes and insurance
+// directly. Typical of a seller-financed mortgage and note, or an investor buyer.
+addColumnIfMissing('loans', 'escrow_structure', "TEXT NOT NULL DEFAULT 'piti' CHECK (escrow_structure IN ('pi','pit','piti'))");
+// Who the buyer is: a tenant buyer living in the home, or an investor buyer who owns it
+// as a rental or flip. Investors do not get the first-time homeowner welcome guide.
+addColumnIfMissing('loans', 'buyer_type', "TEXT NOT NULL DEFAULT 'tenant_buyer' CHECK (buyer_type IN ('tenant_buyer','investor'))");
+
+// A seller-financed mortgage and note (deed transferred at closing) is its own agreement
+// type, and P&I is its own payment structure. SQLite cannot alter a CHECK, so a live
+// database whose loans table still carries the older constraints is rebuilt once, the
+// same way migrateAgreementTypes widened it before.
+(function migrateMortgageNoteAndPI() {
+  const t = get("SELECT sql FROM sqlite_master WHERE type='table' AND name='loans'");
+  if (!t) return;
+  const oldType = "CHECK (loan_type IN ('agreement_for_deed','land_contract','land_trust_beneficial_interest'))";
+  const newType = "CHECK (loan_type IN ('agreement_for_deed','land_contract','land_trust_beneficial_interest','mortgage_note'))";
+  const oldStruct = "CHECK (escrow_structure IN ('pit','piti'))";
+  const newStruct = "CHECK (escrow_structure IN ('pi','pit','piti'))";
+  if (!t.sql.includes(oldType) && !t.sql.includes(oldStruct)) return;
+  const sql = t.sql.replace('CREATE TABLE loans', 'CREATE TABLE loans_new')
+    .replace('CREATE TABLE "loans"', 'CREATE TABLE loans_new')
+    .replace(oldType, newType).replace(oldStruct, newStruct);
+  if (!sql.includes('loans_new')) throw new Error('Could not rebuild loans table: unexpected CREATE statement');
+  const indexes = all("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='loans' AND sql IS NOT NULL");
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec('BEGIN');
+  try {
+    db.exec(sql);
+    const cols = db.prepare('PRAGMA table_info(loans)').all().map(c => c.name).join(',');
+    db.exec(`INSERT INTO loans_new (${cols}) SELECT ${cols} FROM loans;
+             DROP TABLE loans; ALTER TABLE loans_new RENAME TO loans;`);
+    for (const ix of indexes) db.exec(ix.sql);
+    db.exec('COMMIT');
+  } catch (e) {
+    db.exec('ROLLBACK');
+    db.exec('PRAGMA foreign_keys = ON');
+    throw e;
+  }
+  db.exec('PRAGMA foreign_keys = ON');
+  console.log('Loans: added the mortgage/note agreement type and the P&I payment structure');
+})();
 // A template row can claim one of the system emails — welcome guide, escrow update,
 // payoff ready, partial-payment receipt. When a company customizes one, its wording
 // replaces the built-in intro; the computed numbers block is always appended so a

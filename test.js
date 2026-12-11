@@ -3554,6 +3554,89 @@ async function main() {
     ok(x.status === 200, 'removing one frees the slot');
   }
 
+  {
+    console.log('— mortgage / note, P&I only, investor buyers');
+    let pr = await req('/api/admin/properties', { method: 'POST', body: JSON.stringify({ address: '77 Note Ave', city: 'Flint', state: 'MI' }) });
+    const np = pr.json.id;
+    let x = await req(`/api/admin/properties/${np}/sell`, { method: 'POST', body: JSON.stringify({
+      buyer_name: 'Ivy Investor', buyer_email: 'ivy.investor@test.com', buyer_phone: '614-555-0101',
+      loan_type: 'mortgage_note', escrow_structure: 'pi', buyer_type: 'investor',
+      sale_price_cents: 8000000, down_payment_cents: 1000000, principal_cents: 7000000,
+      interest_rate_bps: 900, term_months: 360, first_payment_date: '2026-01-01',
+      monthly_taxes_cents: 15000, monthly_insurance_cents: 9000 }) });
+    ok(x.status === 200, 'a mortgage/note sale to an investor goes through');
+    const nl = x.json.loan_id;
+    x = await req('/api/admin/loans/' + nl);
+    const L = x.json.loan;
+    ok(L.loan_type === 'mortgage_note', 'stored as a mortgage / note');
+    ok(L.escrow_structure === 'pi' && L.escrow_cents === 0, 'P&I only: nothing escrowed');
+    ok(!L.monthly_taxes_cents && !L.monthly_insurance_cents, 'P&I ignores tax and insurance figures sent with the sale');
+    ok(L.buyer_type === 'investor', 'buyer is marked as an investor');
+    x = await req(`/api/admin/loans/${nl}/homebuyer-guide`, { method: 'POST', body: '{}' });
+    ok(x.status === 400 && /investor/i.test(x.json.error), 'investor buyers do not get the homeowner welcome guide');
+
+    // Payments go straight to interest and principal.
+    x = await req(`/api/admin/loans/${nl}/escrow/analyze`, { method: 'POST', body: JSON.stringify({ apply: true }) });
+    ok(x.status === 400 && /P&I/.test(x.json.error), 'an escrow analysis cannot add escrow to a P&I loan');
+
+    // Switching to PITI puts escrow back; switching to P&I takes it out again.
+    x = await req('/api/admin/loans/' + nl, { method: 'PUT', body: JSON.stringify({ escrow_structure: 'piti', monthly_taxes_cents: 12000, monthly_insurance_cents: 6000 }) });
+    ok(x.json.loan.escrow_structure === 'piti' && x.json.loan.escrow_cents === 18000, 'PITI escrows taxes plus insurance');
+    x = await req('/api/admin/loans/' + nl, { method: 'PUT', body: JSON.stringify({ escrow_structure: 'pi', monthly_taxes_cents: 12000 }) });
+    ok(x.json.loan.escrow_structure === 'pi' && x.json.loan.escrow_cents === 0 && !x.json.loan.monthly_taxes_cents,
+      'back to P&I zeroes the escrow');
+    x = await req('/api/admin/loans/' + nl, { method: 'PUT', body: JSON.stringify({ buyer_type: 'tenant_buyer' }) });
+    ok(x.json.loan.buyer_type === 'tenant_buyer', 'buyer type can be changed to tenant buyer');
+    x = await req('/api/admin/loans/' + nl, { method: 'PUT', body: JSON.stringify({ buyer_type: 'investor' }) });
+
+    // A mortgage is foreclosed, not forfeited: no Michigan land contract track.
+    await req('/api/admin/notice-sweep', { method: 'POST', body: '{}' });
+    x = await req(`/api/admin/loans/${nl}/notices`);
+    const ns = x.json || [];
+    ok(!ns.some(n => n.stage === 'mi_dc101'), 'a past-due Michigan mortgage gets no DC 101 forfeiture notice');
+    ok(!ns.some(n => /Land Contract/.test(n.body || '')), 'nor any land contract wording');
+    ok(ns.some(n => /HELD, mortgage\/note default/.test(n.subject)) &&
+       ns.filter(n => n.type === 'legal_notice').every(n => /HELD|superseded/.test(n.subject)),
+      'legal notices on a mortgage are held for counsel (foreclosure), never sent');
+    x = await req(`/api/admin/loans/${nl}/dc101/prepare`, { method: 'POST', body: '{}' });
+    ok(x.status === 400 && /mortgage/i.test(x.json.error), 'a DC 101 cannot be prepared on a mortgage');
+
+    // Redo a deal as a new note: cancel the old loan, sell again to the same buyer.
+    x = await req(`/api/admin/properties/${np}/sell`, { method: 'POST', body: JSON.stringify({
+      buyer_name: 'Ivy Investor', buyer_email: 'ivy.investor@test.com', sale_price_cents: 1, principal_cents: 1,
+      interest_rate_bps: 1, term_months: 1, first_payment_date: '2027-01-01' }) });
+    ok(x.status === 400, 'a buyer with a live loan cannot be sold a second one');
+    x = await req('/api/admin/loans/' + nl, { method: 'PUT', body: JSON.stringify({ status: 'cancelled' }) });
+    ok(x.json.loan.status === 'cancelled', 'the old loan is cancelled');
+    x = await req('/api/admin/properties/' + np);
+    ok(!x.json.loan, 'a house whose only loan is cancelled offers a new sale');
+    x = await req(`/api/admin/properties/${np}/sell`, { method: 'POST', body: JSON.stringify({
+      buyer_name: 'Ivy Investor', buyer_email: 'Ivy.Investor@test.com', loan_type: 'mortgage_note',
+      escrow_structure: 'pi', buyer_type: 'investor', sale_price_cents: 6500000, principal_cents: 6500000,
+      interest_rate_bps: 900, term_months: 300, first_payment_date: '2027-01-01' }) });
+    ok(x.status === 200 && x.json.existing_buyer && !x.json.temp_password,
+      'the same buyer goes on the new note with their existing login, no new invitation');
+    const nl2 = x.json.loan_id;
+    x = await req('/api/admin/loans/' + nl2);
+    ok(x.json.loan.loan_type === 'mortgage_note' && x.json.loan.principal_balance_cents === 6500000 &&
+       x.json.ledger.length === 0, 'the new note starts with a clean ledger');
+    x = await req(`/api/admin/loans/${nl}`);
+    ok(x.json.loan.status === 'cancelled' && x.json.ledger !== undefined, 'the old loan and its history are kept');
+    x = await req('/api/admin/properties/' + np);
+    ok(x.json.loan && x.json.loan.id === nl2, 'the house now shows the new note');
+
+    // The new-loan form takes the same options.
+    pr = await req('/api/admin/properties', { method: 'POST', body: JSON.stringify({ address: '78 Note Ave', city: 'Flint', state: 'MI' }) });
+    x = await req('/api/admin/loans', { method: 'POST', body: JSON.stringify({
+      property_id: pr.json.id, loan_type: 'mortgage_note', escrow_structure: 'pi', buyer_type: 'investor',
+      sale_price_cents: 5000000, principal_cents: 5000000, interest_rate_bps: 800, term_months: 240,
+      first_payment_date: '2027-01-01', escrow_cents: 20000 }) });
+    ok(x.status === 200 && x.json.loan.loan_type === 'mortgage_note' && x.json.loan.escrow_cents === 0 &&
+      x.json.loan.buyer_type === 'investor', 'a loan created directly can be a P&I mortgage to an investor');
+    x = await req('/api/admin/doc-templates/welcome_guide.pdf?structure=pi');
+    ok(x.status === 200, 'the welcome guide previews as P&I');
+  }
+
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 }
