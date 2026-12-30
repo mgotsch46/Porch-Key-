@@ -3741,6 +3741,20 @@ async function main() {
       x.json.loan.buyer_type === 'investor', 'a loan created directly can be a P&I mortgage to an investor');
     x = await req('/api/admin/doc-templates/welcome_guide.pdf?structure=pi');
     ok(x.status === 200, 'the welcome guide previews as P&I');
+    // What the guide tells a buyer to do about insurance, by loan structure.
+    const guideText = (structure) => require('./guide').render({
+      company: { name: 'Acme Servicing', mailing_address: '1 Main St', mailing_city: 'Tampa', mailing_state: 'FL',
+        mailing_zip: '33601', contact_email: 'help@acme.test' },
+      loan: { escrow_structure: structure, grace_days: 5, due_day: 1 },
+      property: { address: '9 Elm', city: 'Detroit', state: 'MI', zip: '48228', trust_name: 'Elm Trust' },
+    }).toString('latin1').split('\n').map(l => (l.match(/\((.*)\) Tj/) || [])[1]).filter(Boolean).join(' ');
+    const pit = guideText('pit');
+    ok(/Send us your declarations page/.test(pit) && /full replacement cost/.test(pit) && /help@acme\.test/.test(pit),
+      'the PIT guide asks the buyer for their declarations page');
+    ok(/Add Acme Servicing as loss payee at 1 Main St, Tampa, FL 33601/.test(pit) && !/Elm Trust/.test(pit),
+      'the PIT guide names the servicer as loss payee, not the trust');
+    ok(!/declarations page/.test(guideText('piti')), 'the PITI guide does not ask for a declarations page');
+    ok(/Add Elm Trust as loss payee/.test(guideText('pi')), 'the P&I guide still names the trust');
   }
 
   console.log(`\n${pass} passed, ${fail} failed`);
