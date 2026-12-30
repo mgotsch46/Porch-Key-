@@ -139,9 +139,17 @@ function render({ company, loan, property, tenant, logo }) {
   const piti = structure === 'piti';
   const pi = structure === 'pi';
   const servicer = (company && (company.mgmt_company_name || company.name)) || 'SAA Property Management, LLC';
-  const trust = (property && property.trust_name) || servicer;
-  const lossAddr = [company && company.mailing_address, company && company.mailing_city,
-    company && company.mailing_state, company && company.mailing_zip].filter(Boolean);
+  // On a PIT loan the servicer tracks the buyer's own policy, so the servicer is the loss
+  // payee. A P&I loan still names the trust that holds the house, when there is one.
+  const lossPayee = structure === 'pit' ? servicer : ((property && property.trust_name) || servicer);
+  // Agents copy this block word for word: street on one line, "City, ST zip" on the next.
+  const co = company || {};
+  const lossAddr = [co.mailing_address,
+    [[co.mailing_city, co.mailing_state].filter(Boolean).join(', '), co.mailing_zip].filter(Boolean).join(' ')].filter(Boolean);
+  // The store apps cannot take uploads, so the guide points at the website for that.
+  const sendDecTo = co.contact_email
+    ? `Email it to ${co.contact_email}, or sign in on the website and upload it under Documents.`
+    : 'Sign in on the website and upload it under Documents.';
   const grace = Number(loan.grace_days) || 0;
   const dueDay = Number(loan.due_day) || 1;
   const ord = (n) => n + ({ 1: 'st', 2: 'nd', 3: 'rd' }[n % 10 > 3 || (n % 100 >= 11 && n % 100 <= 13) ? 0 : n % 10] || 'th');
@@ -152,8 +160,9 @@ function render({ company, loan, property, tenant, logo }) {
     footer: `${servicer} · This guide is for general information only — it is not legal, tax, or insurance advice.`,
   });
 
-  const H = (s) => { d.space(10); d.text(s, { size: 14, bold: true, color: NAVY, gap: 3 }); d.rule(GOLD); };
-  const sub = (s) => d.text(s, { size: 10.5, bold: true, color: GOLD, gap: 3 });
+  // room() keeps a heading on the same page as the first lines under it.
+  const H = (s) => { d.space(10); d.room(75); d.text(s, { size: 14, bold: true, color: NAVY, gap: 3 }); d.rule(GOLD); };
+  const sub = (s) => { d.room(44); d.text(s, { size: 10.5, bold: true, color: GOLD, gap: 3 }); };
   const p = (s, opts = {}) => d.text(s, { size: 10, color: INK, gap: 4, ...opts });
   const note = (s) => d.text(s, { size: 9, color: GRAY, gap: 4 });
   const check = (s) => { d.text('•  ' + s, { size: 10, color: INK, gap: 5 }); };
@@ -189,9 +198,13 @@ function render({ company, loan, property, tenant, logo }) {
   d.space(3);
   if (!piti) {
     sub('LOSS PAYEE — ADD EXACTLY AS WRITTEN');
-    p(trust, { bold: true });
-    for (const line of lossAddr.length ? [lossAddr.slice(0, 1).join(''), lossAddr.slice(1).join(', ')] : []) if (line) p(line);
+    p(lossPayee, { bold: true });
+    for (const line of lossAddr) p(line);
     d.space(4);
+  }
+  if (structure === 'pit') {
+    check(`Send us your declarations page. Your insurance agent can give you a copy. It must show full ` +
+      `replacement cost coverage and list ${lossPayee} as the loss payee. ${sendDecTo}`);
   }
   check('Transfer all utility accounts into your name — gas, electric, water, and any others currently in the seller\'s name.');
   check(`Sign into the ${servicer} mobile app and confirm your first payment due date and amount. All payments are made in the app.`);
@@ -296,8 +309,9 @@ function render({ company, loan, property, tenant, logo }) {
   } else {
     step(1, 'Full replacement cost coverage means your policy must pay to rebuild your home completely if it is ' +
       'destroyed — not just its current market value. Confirm this with your agent.');
-    step(2, `Add ${trust} as loss payee${lossAddr.length ? ` at ${lossAddr.join(', ')}` : ''}. This is required — ` +
-      'verify it appears correctly on your declarations page.');
+    step(2, `Add ${lossPayee} as loss payee${lossAddr.length ? ` at ${lossAddr.join(', ')}` : ''}. This is required — ` +
+      'verify it appears correctly on your declarations page' +
+      (structure === 'pit' ? `, then send us a copy of that page. ${sendDecTo}` : '.'));
     step(3, 'You pay your premiums directly. Set a reminder — a missed premium can cancel your coverage.');
     step(4, 'Personal belongings are separate. The policy covers the structure; furniture, electronics, and ' +
       'valuables need personal property coverage. Ask your agent.');
